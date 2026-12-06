@@ -24782,23 +24782,34 @@ impl SessionManager {
     let Some(spec) = resolve_provider(&member_key.provider_id) else {
       return Err("账号不存在或已被移除".to_string());
     };
-    let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
-      .ok()
-      .flatten()
-      .and_then(|upstream| crate::proxy_bridge::resolve_local_http_proxy(&upstream).ok())
-      .map(|u| platform::format_account_proxy(&u));
+    let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?
+      .map(|upstream| crate::proxy_bridge::resolve_local_http_proxy(&upstream))
+      .transpose()?
+      .map(|url| platform::format_account_proxy(&url));
+    if acc.proxy_pool_id.is_some() && proxy_url.is_none() {
+      return Err("该账号代理池没有可用节点".to_string());
+    }
     let timezone_init_script = acc
       .timezone
       .as_deref()
       .map(platform::build_timezone_override_init_js);
     Ok(crate::platform::mobile::GroupTurnWebViewSpec {
-      provider_id: acc.provider_id.as_str().to_string(),
       uuid: acc.uuid.clone(),
       entry_url: spec.info.entry_url,
       allowed_hosts: spec.allowed_hosts,
       proxy_url,
       timezone_init_script,
     })
+  }
+
+  #[cfg(any(target_os = "android", test))]
+  fn group_webview_host(url: &str, allowed_hosts: &[String]) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https" && allowed_hosts.iter().any(|domain| {
+      domain == "*" || crate::providers::host_matches(host, domain)
+    }))
+    .then(|| host.to_string())
   }
 
   #[cfg(all(not(desktop), target_os = "android"))]
@@ -24841,36 +24852,23 @@ impl SessionManager {
     // already on a page).
     if current_url.trim().is_empty() || current_url == "about:blank" {
       let target = bound_url
-        .clone()
-        .unwrap_or_else(|| spec.entry_url.clone());
-      if let Ok(target_url) = Url::parse(&target) {
-        if matches!(
-          classify_top_level_url(&provider_spec, &target_url, false),
-          NavigationDecision::AllowHttps
-        ) {
-          if crate::platform::mobile::navigate_group_webview(
-            app,
-            &member_key.uuid,
-            target_url.as_str(),
-          )
-          .await
-          .is_ok()
-          {
-            Self::mobile_wait_settled(app, &member_key.uuid, 20).await;
-            if let Ok(u) =
-              crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
-            {
-              *current_url = u;
-            }
-          }
+        .as_deref()
+        .filter(|url| Self::group_webview_host(url, &spec.allowed_hosts).is_some())
+        .unwrap_or(&spec.entry_url);
+      if crate::platform::mobile::navigate_group_webview(app, &member_key.uuid, target)
+        .await
+        .is_ok()
+      {
+        Self::mobile_wait_settled(app, &member_key.uuid, 20).await;
+        if let Ok(url) = crate::platform::mobile::group_webview_url(app, &member_key.uuid).await {
+          *current_url = url;
         }
       }
       return;
     }
-    let host = Url::parse(current_url)
-      .ok()
-      .and_then(|u| u.host_str().map(ToString::to_string))
-      .unwrap_or_default();
+    let Some(host) = Self::group_webview_host(current_url, &spec.allowed_hosts) else {
+      return;
+    };
     let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
     if adapter.thread_url_patterns.is_empty() {
       return;
@@ -24993,6 +24991,10 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<String> {
+    // The Android proxy override belongs to the entire application process.
+    static GROUP_WEBVIEW_TURN: Mutex<()> = Mutex::const_new(());
+    let _turn = GROUP_WEBVIEW_TURN.lock().await;
+
     if !self
       .update_group_message_state(
         app,
@@ -25069,16 +25071,7 @@ impl SessionManager {
       )
       .await;
 
-    // Always release the headless view (parked for the next turn / View).
-    let _ = crate::platform::mobile::release_group_webview(
-      app,
-      &member_key.uuid,
-      member_key.provider_id.as_str(),
-      &spec.entry_url,
-      spec.allowed_hosts.clone(),
-      true,
-    )
-    .await;
+    let _ = crate::platform::mobile::release_group_webview(app, &member_key.uuid).await;
     // Last turn out stops the keep-alive service (refcounted; a parallel
     // member turn keeps it running). Safe even if acquire failed.
     let _ = crate::platform::mobile::release_group_turn_keep_alive(app).await;
@@ -25123,18 +25116,27 @@ impl SessionManager {
       .mobile_prepare_group_member_thread(app, group_id, member_key, spec, current_url)
       .await;
 
-    let host = Url::parse(current_url)
-      .ok()
-      .and_then(|u| u.host_str().map(ToString::to_string))
-      .unwrap_or_default();
-    let adapter = {
-      let locked = self.inner.lock().await;
-      let app_data_dir = locked.app_data_dir.clone();
-      site_adapters::resolve_adapter_for_host(&app_data_dir, &host)
-    };
-
+    let app_data_dir = self.inner.lock().await.app_data_dir.clone();
     for retry_round in 0..2usize {
       Self::mobile_wait_settled(app, &member_key.uuid, 18).await;
+      *current_url = crate::platform::mobile::group_webview_url(app, &member_key.uuid)
+        .await
+        .unwrap_or_default();
+      let Some(host) = Self::group_webview_host(current_url, &spec.allowed_hosts) else {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            Some(String::new()),
+            Some(Some("当前页面不在该账号允许的 HTTPS 域名中".to_string())),
+            true,
+          )
+          .await;
+        return None;
+      };
+      let mut adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
 
       let Some((_, _, prompt_text, fingerprint)) = self
         .build_turn_prompt_for_member(
@@ -25169,36 +25171,26 @@ impl SessionManager {
               // and start a fresh one (same recovery as desktop).
               recovered_dead_wv = true;
               send_eval_misses = 0;
-              let _ = crate::platform::mobile::release_group_webview(
-                app,
-                &member_key.uuid,
-                member_key.provider_id.as_str(),
-                &spec.entry_url,
-                spec.allowed_hosts.clone(),
-                false,
-              )
-              .await;
-              if let Ok(url) =
-                crate::platform::mobile::ensure_group_webview(app, spec.clone()).await
+              let released = crate::platform::mobile::release_group_webview(app, &member_key.uuid)
+                .await
+                .is_ok();
+              if released
+                && crate::platform::mobile::ensure_group_webview(app, spec.clone()).await.is_ok()
               {
-                *current_url = url;
-                Self::mobile_wait_settled(app, &member_key.uuid, 18).await;
-                if let Some((_, _, rebuilt, _)) = self
-                  .build_turn_prompt_for_member(
-                    group_id,
-                    member_key,
-                    0,
-                    msg_id,
-                    user_msg_id,
-                    raw_user_content,
-                    effective_stage_instruction,
-                    hop_depth,
-                  )
-                  .await
+                current_url.clear();
+                self
+                  .mobile_prepare_group_member_thread(app, group_id, member_key, spec, current_url)
+                  .await;
+                if let Ok(url) =
+                  crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
                 {
-                  send_js = build_group_send_js(&adapter, msg_id, &rebuilt);
+                  if let Some(host) = Self::group_webview_host(&url, &spec.allowed_hosts) {
+                    *current_url = url;
+                    adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+                    send_js = build_group_send_js(&adapter, msg_id, &prompt_text);
+                    continue;
+                  }
                 }
-                continue;
               }
             }
             if send_eval_misses >= 6 || attempt == 23 {
@@ -26074,6 +26066,24 @@ mod tests {
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn group_webview_host_requires_https_and_an_allowed_host() {
+    let allowed = vec!["example.test".to_string()];
+    for url in ["https://example.test", "https://sub.example.test/chat"] {
+      assert!(SessionManager::group_webview_host(url, &allowed).is_some());
+    }
+    for url in [
+      "http://example.test",
+      "https://example.test.unrelated.test",
+      "https://notexample.test",
+      "https://example.test@unrelated.test",
+      "about:blank",
+      "data:text/html,page",
+    ] {
+      assert!(SessionManager::group_webview_host(url, &allowed).is_none());
+    }
   }
 
   #[test]

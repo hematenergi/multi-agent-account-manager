@@ -369,7 +369,6 @@ pub async fn export_profile_cookies(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupTurnWebViewSpec {
-  pub provider_id: String,
   pub uuid: String,
   pub entry_url: String,
   pub allowed_hosts: Vec<String>,
@@ -391,7 +390,7 @@ struct GroupWebViewValueResponse {
   value: String,
 }
 
-/// Obtain (reuse or create) the headless WebView for a member's profile.
+/// Open a headless WebView for a member's profile.
 /// Returns the WebView's current URL ("" when fresh / about:blank).
 #[cfg(target_os = "android")]
 pub async fn ensure_group_webview(
@@ -461,29 +460,18 @@ pub async fn group_webview_url(app: &AppHandle, uuid: &str) -> Result<String, St
   Ok(resp.url)
 }
 
-/// Detach the headless WebView; park it for reuse when `park` is true
-/// (same cache the visible session uses), else destroy it.
+/// Destroy the group WebView and wait for the process proxy to clear.
 #[cfg(target_os = "android")]
 pub async fn release_group_webview(
   app: &AppHandle,
   uuid: &str,
-  provider_id: &str,
-  entry_url: &str,
-  allowed_hosts: Vec<String>,
-  park: bool,
 ) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
     .0
     .run_mobile_plugin_async::<serde_json::Value>(
       "releaseGroupWebView",
-      serde_json::json!({
-        "uuid": uuid,
-        "providerId": provider_id,
-        "entryUrl": entry_url,
-        "allowedHosts": allowed_hosts,
-        "park": park,
-      }),
+      serde_json::json!({ "uuid": uuid }),
     )
     .await
     .map(|_| ())

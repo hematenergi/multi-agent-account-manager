@@ -149,7 +149,6 @@ class ExportProfileCookiesArgs {
 
 @InvokeArg
 class EnsureGroupWebViewArgs {
-    var providerId: String = ""
     var uuid: String = ""
     var entryUrl: String = ""
     var allowedHosts: Array<String> = emptyArray()
@@ -172,15 +171,6 @@ class NavigateGroupWebViewArgs {
 class EvaluateGroupWebViewArgs {
     var uuid: String = ""
     var script: String = ""
-}
-
-@InvokeArg
-class ReleaseGroupWebViewArgs {
-    var uuid: String = ""
-    var providerId: String = ""
-    var entryUrl: String = ""
-    var allowedHosts: Array<String> = emptyArray()
-    var park: Boolean = true
 }
 
 @InvokeArg
@@ -558,7 +548,6 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(EnsureGroupWebViewArgs::class.java)
         activity.runOnUiThread {
             val spec = GroupTurnSpec(
-                providerId = args.providerId,
                 uuid = args.uuid,
                 entryUrl = args.entryUrl,
                 allowedHosts = args.allowedHosts.toList(),
@@ -615,21 +604,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun releaseGroupWebView(invoke: Invoke) {
-        val args = invoke.parseArgs(ReleaseGroupWebViewArgs::class.java)
+        val args = invoke.parseArgs(GroupWebViewUuidArgs::class.java)
         activity.runOnUiThread {
-            try {
-                val spec = GroupTurnSpec(
-                    providerId = args.providerId,
-                    uuid = args.uuid,
-                    entryUrl = args.entryUrl,
-                    allowedHosts = args.allowedHosts.toList(),
-                    proxyUrl = null,
-                    timezoneInitScript = null,
-                )
-                GroupTurnWebViews.release(spec, args.park)
-                invoke.resolve(JSObject())
-            } catch (t: Throwable) {
-                invoke.reject(t.message ?: "Failed to release group webview")
+            GroupTurnWebViews.release(args.uuid) { result ->
+                result.onSuccess { invoke.resolve(JSObject()) }
+                    .onFailure { invoke.reject(it.message ?: "Failed to release group webview") }
             }
         }
     }

@@ -95,6 +95,8 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         trim(MAX_ACCOUNT_PAGES)
     }
 
+    fun clear() = trim(0)
+
     fun discardProfile(uuid: String) {
         pages.keys.filter { it.second == uuid }.forEach { pages.remove(it)?.view?.destroy() }
     }
