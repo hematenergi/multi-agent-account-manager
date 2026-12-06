@@ -2109,7 +2109,7 @@ mod tests {
     let nodes = crate::singbox_sidecar::parse_subscription_content(&conf).unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].outbound["private_key"], private);
-    assert_eq!(nodes[0].outbound["pre_shared_key"], shared);
+    assert_eq!(nodes[0].outbound["peers"][0]["pre_shared_key"], shared);
 
     let mut store = AccountsStoreFile::default();
     let mut inline = ProxyPool {
