@@ -3,7 +3,9 @@ package com.ldjx.accountmanager
 import android.app.Activity
 import android.os.Build
 import java.io.File
-import java.io.FileOutputStream
+import java.io.InputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
@@ -25,50 +27,45 @@ internal object SingBoxRuntime {
     "x86" to "sing-box-386",
   )
 
-  fun ensureBinary(activity: Activity): Result<String> {
-    val assetName = Build.SUPPORTED_ABIS.firstNotNullOfOrNull { abiAssetNames[it] }
-      ?: return Result.failure(
-        IllegalStateException(
-          "Unsupported device ABI: ${Build.SUPPORTED_ABIS.joinToString()}"
-        )
-      )
-    val dest = File(activity.filesDir, "sing-box")
-    if (dest.isFile && dest.canExecute()) {
-      return Result.success(dest.absolutePath)
+  private fun sha256(input: InputStream): ByteArray {
+    val digest = MessageDigest.getInstance("SHA-256")
+    DigestInputStream(input, digest).use { stream ->
+      val buffer = ByteArray(8192)
+      while (stream.read(buffer) != -1) {
+        // DigestInputStream updates the hash as bytes are read.
+      }
     }
-    return try {
+    return digest.digest()
+  }
+
+  @Synchronized
+  fun ensureBinary(activity: Activity): Result<String> = runCatching {
+    val assetName = Build.SUPPORTED_ABIS.firstNotNullOfOrNull { abiAssetNames[it] }
+      ?: error("Unsupported device ABI: ${Build.SUPPORTED_ABIS.joinToString()}")
+    val dest = File(activity.filesDir, "sing-box")
+    val expected = sha256(activity.assets.open(assetName))
+    if (dest.isFile && dest.canExecute() && expected.contentEquals(sha256(dest.inputStream()))) {
+      return@runCatching dest.absolutePath
+    }
+
+    val candidate = File.createTempFile("sing-box-", ".tmp", activity.filesDir)
+    try {
       activity.assets.open(assetName).use { input ->
-        FileOutputStream(dest).use { output ->
-          input.copyTo(output)
-        }
+        candidate.outputStream().use { output -> input.copyTo(output) }
       }
-      if (!dest.setExecutable(true, false) || !dest.canExecute()) {
-        dest.delete()
-        return Result.failure(
-          IllegalStateException("Failed to mark sing-box executable")
-        )
-      }
-      // Smoke test: a binary for the wrong ABI (or a broken extract) fails
-      // here with a clear error instead of later at spawn time.
-      val proc = ProcessBuilder(dest.absolutePath, "version")
+      check(expected.contentEquals(sha256(candidate.inputStream()))) { "sing-box extraction hash mismatch" }
+      check(candidate.setExecutable(true, true)) { "Failed to mark sing-box executable" }
+      val proc = ProcessBuilder(candidate.absolutePath, "version")
         .redirectErrorStream(true)
         .start()
-      val finished = proc.waitFor(10, TimeUnit.SECONDS)
-      if (!finished || proc.exitValue() != 0) {
-        proc.destroy()
-        dest.delete()
-        return Result.failure(
-          IllegalStateException("sing-box core does not run on this device")
-        )
+      if (!proc.waitFor(10, TimeUnit.SECONDS) || proc.exitValue() != 0) {
+        proc.destroyForcibly()
+        error("sing-box core does not run on this device")
       }
-      Result.success(dest.absolutePath)
-    } catch (t: Throwable) {
-      runCatching { dest.delete() }
-      Result.failure(
-        IllegalStateException(
-          "Failed to install sing-box core ($assetName): ${t.message}"
-        )
-      )
+      check(candidate.renameTo(dest)) { "Failed to install sing-box core ($assetName)" }
+      dest.absolutePath
+    } finally {
+      candidate.delete()
     }
   }
 }

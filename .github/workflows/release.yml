@@ -115,8 +115,27 @@ jobs:
       NDK_VERSION: 28.2.13676358
       BUILD_TOOLS: 37.0.0
       APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant }}
-      APK_TARGET: ${{ github.ref_type == 'tag' && 'universal' || inputs.android_target }}
+      APK_TARGET: ${{ github.ref_type == 'tag' && 'universal' || inputs.android_target || 'aarch64' }}
+      APK_ABI_LABEL: ${{ (github.ref_type == 'tag' || inputs.android_target == 'universal') && 'universal' || 'arm64' }}
+      PUBLISH_APK: ${{ github.ref_type == 'tag' || inputs.publish_release == true }}
     steps:
+      - name: Require release signing for publication
+        if: env.PUBLISH_APK == 'true' || env.APK_VARIANT == 'release'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ "$APK_VARIANT" != release ]; then
+            echo "Publication requires an Android release build." >&2
+            exit 1
+          fi
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] ||
+             [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Missing Android release signing secrets." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -143,11 +162,11 @@ jobs:
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
-          TARGET_FLAG=""
-          if [ "$APK_TARGET" = "aarch64" ]; then TARGET_FLAG="--target aarch64"; fi
+          target_flags=()
+          if [ "$APK_TARGET" = "aarch64" ]; then target_flags=(--target aarch64); fi
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci $TARGET_FLAG; then
+            if npm run tauri -- android build --debug --apk --ci "${target_flags[@]}"; then
               ok=1
               break
             fi
@@ -161,11 +180,11 @@ jobs:
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         run: |
-          TARGET_FLAG=""
-          if [ "$APK_TARGET" = "aarch64" ]; then TARGET_FLAG="--target aarch64"; fi
+          target_flags=()
+          if [ "$APK_TARGET" = "aarch64" ]; then target_flags=(--target aarch64); fi
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --ci $TARGET_FLAG; then
+            if npm run tauri -- android build --apk --ci "${target_flags[@]}"; then
               ok=1
               break
             fi
@@ -186,34 +205,39 @@ jobs:
           umask 077
           keystore="$RUNNER_TEMP/android-release.keystore"
           trap 'rm -f "$keystore"' EXIT
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-              --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
-              --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
-              --out "$RUNNER_TEMP/account-manager-release.apk" \
-              src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
-          elif [ "${{ github.ref_type }}" != "tag" ]; then
-            echo "No release keystore configured; signing with the standard Android debug key (dispatch builds only, not for public distribution)." >&2
-            debug_keystore="$HOME/.android/debug.keystore"
-            if [ ! -f "$debug_keystore" ]; then
-              mkdir -p "$HOME/.android"
-              keytool -genkeypair -keystore "$debug_keystore" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
-            fi
-            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-              --ks "$debug_keystore" --ks-key-alias androiddebugkey \
-              --ks-pass pass:android --key-pass pass:android \
-              --out "$RUNNER_TEMP/account-manager-release.apk" \
-              src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
+          set -o pipefail
+          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          keytool -exportcert -keystore "$keystore" -alias "$ANDROID_KEY_ALIAS" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | awk '{print $1}' \
+            > "$RUNNER_TEMP/android-expected-cert.sha256"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$RUNNER_TEMP/account-manager-release.apk" \
+            src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
+      - name: Verify APK signature and signer
+        run: |
+          set -o pipefail
+          if [ "$APK_VARIANT" = release ]; then
+            expected=$(cat "$RUNNER_TEMP/android-expected-cert.sha256")
           else
-            echo "Missing release keystore secrets (ANDROID_KEYSTORE_BASE64) for a tag release build." >&2
+            expected=$(keytool -exportcert -keystore "$HOME/.android/debug.keystore" \
+              -alias androiddebugkey -storepass android | sha256sum | awk '{print $1}')
+          fi
+          certs=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs \
+            "$RUNNER_TEMP/account-manager-$APK_VARIANT.apk")
+          actual=$(printf '%s\n' "$certs" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($NF)}')
+          if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+            echo "APK signer does not match the configured certificate." >&2
             exit 1
           fi
-      - name: Verify APK signature
-        run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
+          if [ "$APK_VARIANT" = release ] && grep -qi 'CN=Android Debug' <<< "$certs"; then
+            echo "Android debug certificate cannot sign a release APK." >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: android-universal-${{ env.APK_VARIANT }}
+          name: android-${{ env.APK_ABI_LABEL }}-${{ env.APK_VARIANT }}
           path: ${{ runner.temp }}/account-manager-*.apk
           if-no-files-found: error
 
@@ -259,6 +283,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      APK_ABI_LABEL: ${{ (github.ref_type == 'tag' || inputs.android_target == 'universal') && 'universal' || 'arm64' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -274,7 +300,7 @@ jobs:
           path: ${{ runner.temp }}/artifacts/windows
       - uses: actions/download-artifact@v7
         with:
-          name: android-universal-release
+          name: android-${{ env.APK_ABI_LABEL }}-release
           path: ${{ runner.temp }}/artifacts/android
       - uses: actions/download-artifact@v7
         with:
@@ -299,7 +325,8 @@ jobs:
           cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
           cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
           cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
+          apk_name="account-manager-android-${APK_ABI_LABEL}-release.apk"
+          cp "$android_apk" "$pub_dir/$apk_name"
           cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
@@ -315,8 +342,8 @@ jobs:
           mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
           win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
           win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
+          apk_sha=$(sha256sum "$pub_dir/$apk_name" | awk '{print $1}')
+          apk_size=$(stat -c%s "$pub_dir/$apk_name")
           ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
           ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
 
@@ -341,7 +368,8 @@ jobs:
             --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
-            --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
+            --arg apk_url "${base_url}/${apk_name}" \
+            --arg apk_name "$apk_name" \
             --arg apk_sha "$apk_sha" \
             --argjson apk_size "$apk_size" \
             --arg ipa_url "${base_url}/account-manager-ios-unsigned.ipa" \
@@ -368,7 +396,7 @@ jobs:
                 android: {
                   url: $apk_url,
                   sha256: $apk_sha,
-                  filename: "account-manager-android-universal-release.apk",
+                  filename: $apk_name,
                   size: $apk_size
                 },
                 ios: {
@@ -391,7 +419,7 @@ jobs:
             "$pub_dir/account-manager-macos-universal.app.tar.gz"
             "$pub_dir/account-manager-macos-universal.dmg"
             "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-android-universal-release.apk"
+            "$pub_dir/account-manager-android-${APK_ABI_LABEL}-release.apk"
             "$pub_dir/account-manager-ios-unsigned.ipa"
             "$pub_dir/latest.json"
           )
