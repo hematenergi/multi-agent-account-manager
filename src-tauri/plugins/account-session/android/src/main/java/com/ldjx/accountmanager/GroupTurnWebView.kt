@@ -38,6 +38,7 @@ internal object GroupTurnWebViews {
     private data class Session(
         val spec: GroupTurnSpec,
         val view: WebView,
+        var ready: Boolean = false,
         var committed: Boolean = false,
         var dead: Boolean = false,
     )
@@ -111,6 +112,7 @@ internal object GroupTurnWebViews {
             session = active
 
             if (proxy == null) {
+                active.ready = true
                 cb(Result.success(""))
             } else {
                 val config = ProxyConfig.Builder()
@@ -122,7 +124,12 @@ internal object GroupTurnWebViews {
                     .addBypassRule("*.localhost")
                     .build()
                 ProxyController.getInstance().setProxyOverride(config, uiExecutor) {
-                    cb(Result.success(""))
+                    if (session === active) {
+                        active.ready = true
+                        cb(Result.success(""))
+                    } else {
+                        cb(Result.failure(IllegalStateException("Group WebView was released during proxy setup")))
+                    }
                 }
             }
         } catch (failure: Throwable) {
@@ -244,7 +251,7 @@ internal object GroupTurnWebViews {
     }
 
     private fun requireSession(uuid: String): Session =
-        checkNotNull(session?.takeIf { it.spec.uuid == uuid && !it.dead }) {
+        checkNotNull(session?.takeIf { it.spec.uuid == uuid && it.ready && !it.dead }) {
             "Group WebView not found or renderer is gone"
         }
 
