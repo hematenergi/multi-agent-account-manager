@@ -226,7 +226,7 @@ jobs:
           fi
           certs=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs \
             "$RUNNER_TEMP/account-manager-$APK_VARIANT.apk")
-          actual=$(printf '%s\n' "$certs" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($NF)}')
+          actual=$(printf '%s\n' "$certs" | awk '/^(Signer #[0-9]+|V[0-9.]+ Signer):? certificate SHA-256 digest:/ {print tolower($NF)}' | sort -u)
           if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
             echo "APK signer does not match the configured certificate." >&2
             exit 1
