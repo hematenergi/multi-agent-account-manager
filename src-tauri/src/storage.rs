@@ -1,9 +1,15 @@
 use crate::providers::ProviderId;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -606,26 +612,26 @@ pub fn default_prompt_templates() -> Vec<PromptTemplate> {
     PromptTemplate {
       id: "builtin-sum".to_string(),
       shortcut: "sum".to_string(),
-      title: "总结核心要点".to_string(),
-      content: "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n".to_string(),
+      title: "Ringkasan Poin Utama".to_string(),
+      content: "Ringkas konten di atas dengan poin-poin yang jelas: kesimpulan utama, data penting, dan hal yang perlu ditindaklanjuti:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-tr".to_string(),
       shortcut: "tr".to_string(),
-      title: "中英专业翻译".to_string(),
-      content: "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n".to_string(),
+      title: "Terjemahan Profesional ID–EN".to_string(),
+      content: "Terjemahkan konten berikut secara natural dan akurat ke Bahasa Indonesia (jika teks sudah berbahasa Indonesia, terjemahkan ke bahasa Inggris yang natural), pertahankan istilah teknis:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-code".to_string(),
       shortcut: "code".to_string(),
-      title: "代码审查与优化".to_string(),
-      content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n".to_string(),
+      title: "Tinjau & Optimalkan Kode".to_string(),
+      content: "Tinjau kode atau pesan error berikut, tunjukkan potensi bug dan masalah performa, lalu berikan solusi yang bisa langsung dijalankan:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-polish".to_string(),
       shortcut: "polish".to_string(),
-      title: "润色与精简表达".to_string(),
-      content: "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n".to_string(),
+      title: "Poles & Persingkat Teks".to_string(),
+      content: "Tanpa mengubah maksudnya, poles teks berikut agar lebih ringkas, profesional, dan menonjolkan poin penting:\n".to_string(),
     },
   ]
 }
@@ -1873,11 +1879,119 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   ))
 }
 
+const SEALED_WIREGUARD: &str = "maamWireGuardAesGcmV1";
+
+impl ProxyPool {
+  pub fn strip_inline_wireguard_source(&mut self) -> bool {
+    let Some(source) = self.subscription_url.as_deref() else {
+      return false;
+    };
+    let remote = !source.chars().any(char::is_whitespace)
+      && url::Url::parse(source).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host().is_some()
+      });
+    let is_conf = source.to_ascii_lowercase().contains("[interface]");
+    if !remote && (is_conf || self.subscription_nodes.iter().any(is_wireguard_node)) {
+      self.subscription_url = None;
+      return true;
+    }
+    false
+  }
+}
+
+fn is_wireguard_node(node: &SubscriptionNode) -> bool {
+  node.protocol.eq_ignore_ascii_case("wireguard")
+    || node.outbound.get("type").and_then(Value::as_str) == Some("wireguard")
+}
+
+fn wireguard_cipher(path: &Path, create: bool) -> Result<Aes256Gcm, String> {
+  let key_path = path.with_file_name(".wireguard-store-key");
+  let key = match fs::read(&key_path) {
+    Err(err) if create && err.kind() == ErrorKind::NotFound => {
+      let mut key = [0u8; 32];
+      OsRng.fill_bytes(&mut key);
+      let temp = path.with_file_name(format!(".wireguard-key-{}", Uuid::new_v4()));
+      let mut options = OpenOptions::new();
+      options.create_new(true).write(true);
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+      }
+      let mut file = options.open(&temp).map_err(|e| format!("创建 WireGuard 密钥失败: {e}"))?;
+      let written = file.write_all(&key).and_then(|_| file.sync_all());
+      drop(file);
+      let installed = written.and_then(|_| fs::hard_link(&temp, &key_path));
+      let _ = fs::remove_file(&temp);
+      match installed {
+        Ok(()) => Ok(key.to_vec()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => fs::read(&key_path),
+        Err(e) => Err(e),
+      }
+    }
+    result => result,
+  }
+  .map_err(|e| format!("读取或创建 WireGuard 密钥失败: {e}"))?;
+  Aes256Gcm::new_from_slice(&key).map_err(|_| "WireGuard 密钥长度无效".to_string())
+}
+
+fn encode_store(path: &Path, store: &AccountsStoreFile) -> Result<Vec<u8>, String> {
+  // Keep plaintext outbounds in memory; only the disk representation is sealed.
+  let mut store = store.clone();
+  let mut cipher = None;
+  for pool in &mut store.proxy_pools {
+    pool.strip_inline_wireguard_source();
+    for node in pool.subscription_nodes.iter_mut().filter(|node| is_wireguard_node(node)) {
+      if cipher.is_none() {
+        cipher = Some(wireguard_cipher(path, true)?);
+      }
+      let mut nonce = [0u8; 12];
+      OsRng.fill_bytes(&mut nonce);
+      let plaintext = serde_json::to_vec(&node.outbound).map_err(|e| e.to_string())?;
+      let sealed = cipher.as_ref().unwrap()
+        .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
+        .map_err(|_| "加密 WireGuard 节点失败".to_string())?;
+      let mut data = nonce.to_vec();
+      data.extend(sealed);
+      node.outbound = serde_json::json!({ SEALED_WIREGUARD: B64.encode(data) });
+    }
+  }
+  serde_json::to_vec_pretty(&store).map_err(|e| format!("序列化配置失败: {e}"))
+}
+
+fn unlock_wireguard_pools(path: &Path, pools: &mut [ProxyPool]) -> Result<bool, String> {
+  let mut dirty = false;
+  let mut cipher = None;
+  for pool in pools {
+    dirty |= pool.strip_inline_wireguard_source();
+    for node in &mut pool.subscription_nodes {
+      let Some(sealed) = node.outbound.get(SEALED_WIREGUARD) else {
+        dirty |= is_wireguard_node(node);
+        continue;
+      };
+      if cipher.is_none() {
+        cipher = Some(wireguard_cipher(path, false)?);
+      }
+      let data = sealed.as_str()
+        .and_then(|value| B64.decode(value).ok())
+        .filter(|data| data.len() >= 12)
+        .ok_or_else(|| "WireGuard 节点加密格式无效".to_string())?;
+      let (nonce, ciphertext) = data.split_at(12);
+      let plaintext = cipher.as_ref().unwrap()
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| "无法解密 WireGuard 节点".to_string())?;
+      node.outbound = serde_json::from_slice(&plaintext)
+        .map_err(|_| "WireGuard 节点配置无效".to_string())?;
+    }
+  }
+  Ok(dirty)
+}
+
 pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), String> {
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
   }
-  let bytes = serde_json::to_vec_pretty(store).map_err(|e| format!("序列化配置失败: {e}"))?;
+  let bytes = encode_store(path, store)?;
   let tmp_name = format!(
     ".accounts.json.tmp.{}",
     Uuid::new_v4().simple()
@@ -1900,79 +2014,147 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   })
 }
 
-pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
+pub fn load_or_migrate_store(path: &Path) -> Result<LoadedAccountsStore, String> {
   if !path.exists() {
-    return LoadedAccountsStore {
+    return Ok(LoadedAccountsStore {
       store: AccountsStoreFile::default(),
       conflicts: Vec::new(),
       startup_notice: None,
-    };
+    });
   }
 
   let raw = match fs::read_to_string(path) {
     Ok(content) => content,
     Err(err) => {
-      return LoadedAccountsStore {
+      return Ok(LoadedAccountsStore {
         store: AccountsStoreFile::default(),
         conflicts: Vec::new(),
         startup_notice: Some(format!("读取 accounts.json 失败，已回退管理页: {err}")),
-      };
+      });
     }
   };
 
   let parsed: Value = match serde_json::from_str(&raw) {
     Ok(v) => v,
     Err(_) => {
-      return LoadedAccountsStore {
+      return Ok(LoadedAccountsStore {
         store: AccountsStoreFile::default(),
         conflicts: Vec::new(),
         startup_notice: Some("本地 accounts.json 配置损坏，已回退管理页".to_string()),
-      };
+      });
     }
   };
 
   let (mut store, migrated) = match migrate_from_value(parsed) {
     Ok(res) => res,
     Err(reason) => {
-      return LoadedAccountsStore {
+      return Ok(LoadedAccountsStore {
         store: AccountsStoreFile::default(),
         conflicts: Vec::new(),
         startup_notice: Some(format!("解析 accounts.json 失败（{reason}），已回退管理页")),
-      };
+      });
     }
   };
+
+  let secret_migration = unlock_wireguard_pools(path, &mut store.proxy_pools)?;
+  if secret_migration {
+    save_store_atomic(path, &store)?;
+  }
 
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
-    return LoadedAccountsStore {
+    return Ok(LoadedAccountsStore {
       store,
       conflicts,
       startup_notice: Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string()),
-    };
+    });
   }
 
-  if migrated {
+  if migrated && !secret_migration {
     if let Err(err) = save_store_atomic(path, &store) {
-      return LoadedAccountsStore {
+      return Ok(LoadedAccountsStore {
         store,
         conflicts: Vec::new(),
         startup_notice: Some(format!("旧版 Muse 配置原子迁移写盘失败: {err}")),
-      };
+      });
     }
   }
 
-  LoadedAccountsStore {
+  Ok(LoadedAccountsStore {
     store,
     conflicts: Vec::new(),
     startup_notice: None,
-  }
+  })
 }
 
 #[cfg(test)]
 mod tests {
   use super::migrate_from_value;
   use serde_json::json;
+
+  #[test]
+  fn wireguard_import_migrates_and_reloads_without_plaintext() {
+    use super::*;
+
+    let dir = std::env::temp_dir().join(format!("maam-wg-{}", Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("accounts.json");
+    let private = B64.encode([1u8; 32]);
+    let public = B64.encode([2u8; 32]);
+    let shared = B64.encode([3u8; 32]);
+    let conf = format!(
+      "[Interface] PrivateKey = {private} Address = 10.8.0.2 [Peer] PublicKey = {public} PresharedKey = {shared} Endpoint = example.test:51820"
+    );
+    let nodes = crate::singbox_sidecar::parse_subscription_content(&conf).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].outbound["private_key"], private);
+    assert_eq!(nodes[0].outbound["peers"][0]["pre_shared_key"], shared);
+
+    let mut store = AccountsStoreFile::default();
+    let mut inline = ProxyPool {
+      id: "local".to_string(),
+      name: "local".to_string(),
+      proxies: vec![],
+      timezone: None,
+      subscription_url: Some(conf),
+      node_filter: None,
+      subscription_nodes: nodes.clone(),
+      subscription_updated_at_ms: None,
+      bypass_tun: false,
+    };
+    let mut remote = inline.clone();
+    remote.id = "remote".to_string();
+    remote.subscription_url = Some("https://example.test/subscription".to_string());
+    store.proxy_pools = vec![inline.clone(), remote.clone()];
+    fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+
+    assert!(inline.strip_inline_wireguard_source());
+    let expected = vec![inline, remote];
+    for _ in 0..2 {
+      let loaded = load_or_migrate_store(&path).unwrap();
+      assert!(loaded.store.proxy_pools == expected);
+      let disk = fs::read_to_string(&path).unwrap();
+      assert!(!disk.contains("[Interface]"));
+      assert!(!disk.contains(&private));
+      assert!(!disk.contains(&shared));
+      assert!(disk.contains(SEALED_WIREGUARD));
+      assert!(disk.contains("https://example.test/subscription"));
+      save_store_atomic(&path, &loaded.store).unwrap();
+    }
+
+    let key = path.with_file_name(".wireguard-store-key");
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      assert_eq!(fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    fs::remove_file(key).unwrap();
+    let disk = fs::read(&path).unwrap();
+    assert!(load_or_migrate_store(&path).is_err());
+    assert!(fs::read(&path).unwrap() == disk);
+    fs::remove_dir_all(dir).unwrap();
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {

@@ -427,6 +427,41 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       }
       Some(make_node("tuic", name, server, port, Value::Object(out)))
     }
+    "wireguard" => {
+      // Clash Meta wireguard: ip / ipv6 are the local tunnel addresses.
+      let private_key = obj.get("private-key").and_then(val_as_str)?;
+      let public_key = obj.get("public-key").and_then(val_as_str)?;
+      let mut local_address: Vec<String> = Vec::new();
+      if let Some(ip) = obj.get("ip").and_then(val_as_str) {
+        local_address.push(if ip.contains('/') { ip } else { format!("{ip}/32") });
+      }
+      if let Some(ip6) = obj.get("ipv6").and_then(val_as_str) {
+        local_address.push(if ip6.contains('/') { ip6 } else { format!("{ip6}/128") });
+      }
+      if local_address.is_empty() {
+        return None;
+      }
+      let mut out = serde_json::Map::new();
+      out.insert("type".to_string(), json!("wireguard"));
+      out.insert("server".to_string(), json!(server));
+      out.insert("server_port".to_string(), json!(port));
+      out.insert("private_key".to_string(), json!(private_key));
+      out.insert("peer_public_key".to_string(), json!(public_key));
+      if let Some(psk) = obj.get("pre-shared-key").and_then(val_as_str).filter(|s| !s.is_empty()) {
+        out.insert("pre_shared_key".to_string(), json!(psk));
+      }
+      out.insert("local_address".to_string(), json!(local_address));
+      if let Some(m) = obj.get("mtu").and_then(val_as_u16).filter(|m| *m > 0) {
+        out.insert("mtu".to_string(), json!(m));
+      }
+      if let Some(reserved) = obj.get("reserved").and_then(|v| v.as_array()) {
+        let parsed: Vec<u64> = reserved.iter().filter_map(|v| v.as_u64()).collect();
+        if parsed.len() == 3 {
+          out.insert("reserved".to_string(), json!(parsed));
+        }
+      }
+      Some(make_node("wireguard", name, server, port, Value::Object(out)))
+    }
     "socks5" | "socks" => {
       let mut out = serde_json::Map::new();
       out.insert("type".to_string(), json!("socks"));
@@ -733,6 +768,215 @@ fn push_unique_node(
   }
 }
 
+/// Append a default CIDR prefix to a bare WireGuard tunnel address, mirroring
+/// the Clash import path: /32 for IPv4, /128 for IPv6. sing-box rejects a
+/// bare address such as "10.8.0.2" with a fatal decode error.
+fn normalize_wg_address(addr: &str) -> String {
+  if addr.contains('/') {
+    addr.to_string()
+  } else if addr.contains(':') {
+    format!("{addr}/128")
+  } else {
+    format!("{addr}/32")
+  }
+}
+
+/// Split a WireGuard endpoint ("host:port" or "[ipv6]:port") into (server, port).
+fn parse_wg_endpoint(endpoint: &str) -> Option<(String, u16)> {
+  if let Some(rest) = endpoint.strip_prefix('[') {
+    let (host, tail) = rest.split_once(']')?;
+    let port = tail.strip_prefix(':')?.parse::<u16>().ok().filter(|p| *p > 0)?;
+    Some((host.to_string(), port))
+  } else {
+    let (host, port_s) = endpoint.rsplit_once(':')?;
+    let port = port_s.parse::<u16>().ok().filter(|p| *p > 0)?;
+    Some((host.to_string(), port))
+  }
+}
+
+/// One [Peer] section of a WireGuard .conf file.
+#[derive(Default)]
+struct WgPeer {
+  public_key: Option<String>,
+  pre_shared_key: Option<String>,
+  endpoint: Option<String>,
+  reserved: Option<Vec<u64>>,
+  keepalive: Option<u16>,
+}
+
+/// Parse a WireGuard `.conf` file into one userspace endpoint per [Peer].
+///
+/// Returns an empty vec when the file is unusable (missing PrivateKey /
+/// Address, no [Peer] section, a malformed keepalive, or any [Peer] section
+/// missing PublicKey / Endpoint). Failing the whole import is deliberate: a
+/// peer must never be dropped silently.
+fn parse_wireguard_conf(raw: &str) -> Vec<SubscriptionNode> {
+  // Pasting a multi-line .conf into a single-line <input> strips newlines in
+  // browsers; when the text arrives flattened (no line breaks at all),
+  // re-insert breaks before known headers/keys. Real file text (with
+  // newlines) is parsed untouched so base64 keys can never be corrupted.
+  let flattened;
+  let raw = if raw.contains('\n') {
+    raw
+  } else {
+    let mut s = raw.to_string();
+    for marker in [
+      "[Interface]",
+      "[Peer]",
+      "PrivateKey",
+      "Address",
+      "ListenPort",
+      "MTU",
+      "DNS",
+      "PublicKey",
+      "PresharedKey",
+      "Endpoint",
+      "AllowedIPs",
+      "PersistentKeepalive",
+    ] {
+      s = s.replace(marker, &format!("\n{marker}"));
+    }
+    flattened = s;
+    flattened.as_str()
+  };
+
+  let mut section = String::new();
+  let mut private_key: Option<String> = None;
+  let mut addresses: Vec<String> = Vec::new();
+  let mut mtu: Option<u64> = None;
+  let mut interface_keepalive: Option<u16> = None;
+  let mut keepalive_invalid = false;
+  let mut peers: Vec<WgPeer> = Vec::new();
+  let mut current_peer: Option<WgPeer> = None;
+
+  for line in raw.lines() {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+      continue;
+    }
+    if line.starts_with('[') && line.ends_with(']') {
+      let next = line[1..line.len() - 1].trim().to_ascii_lowercase();
+      if next == "peer" {
+        // Starting a new [Peer] section finalizes the previous one.
+        if let Some(peer) = current_peer.take() {
+          peers.push(peer);
+        }
+        current_peer = Some(WgPeer::default());
+      }
+      section = next;
+      continue;
+    }
+    let Some((key, value)) = line.split_once('=') else {
+      continue;
+    };
+    let key = key.trim().to_ascii_lowercase();
+    let value = value.trim().to_string();
+    match (section.as_str(), key.as_str()) {
+      ("interface", "privatekey") => private_key = Some(value),
+      ("interface", "address") => {
+        addresses = value
+          .split(',')
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .collect();
+      }
+      ("interface", "mtu") => mtu = value.parse::<u64>().ok(),
+      ("interface", "persistentkeepalive") => match value.parse::<u16>() {
+        Ok(v) => interface_keepalive = Some(v),
+        Err(_) => keepalive_invalid = true,
+      },
+      ("peer", "publickey") => {
+        current_peer.get_or_insert_with(WgPeer::default).public_key = Some(value);
+      }
+      ("peer", "presharedkey") => {
+        current_peer.get_or_insert_with(WgPeer::default).pre_shared_key = Some(value);
+      }
+      ("peer", "endpoint") => {
+        current_peer.get_or_insert_with(WgPeer::default).endpoint = Some(value);
+      }
+      ("peer", "reserved") => {
+        let parsed: Vec<u64> = value
+          .split(',')
+          .filter_map(|s| s.trim().parse::<u64>().ok())
+          .collect();
+        if parsed.len() == 3 {
+          current_peer.get_or_insert_with(WgPeer::default).reserved = Some(parsed);
+        }
+      }
+      ("peer", "persistentkeepalive") => match value.parse::<u16>() {
+        Ok(v) => {
+          current_peer.get_or_insert_with(WgPeer::default).keepalive = Some(v);
+        }
+        Err(_) => keepalive_invalid = true,
+      },
+      _ => {}
+    }
+  }
+
+  if let Some(peer) = current_peer.take() {
+    peers.push(peer);
+  }
+
+  // A malformed keepalive means the pasted file is mangled: fail the whole
+  // import instead of silently importing a tunnel with wrong settings.
+  if keepalive_invalid {
+    return Vec::new();
+  }
+  let private_key = match private_key.filter(|s| !s.is_empty()) {
+    Some(k) => k,
+    None => return Vec::new(),
+  };
+  if addresses.is_empty() || peers.is_empty() {
+    return Vec::new();
+  }
+  let addresses: Vec<String> = addresses.iter().map(|a| normalize_wg_address(a)).collect();
+
+  let multi = peers.len() > 1;
+  let mut nodes = Vec::with_capacity(peers.len());
+  for (i, peer) in peers.into_iter().enumerate() {
+    let Some(public_key) = peer.public_key.filter(|s| !s.is_empty()) else {
+      return Vec::new();
+    };
+    let Some((server, port)) = peer.endpoint.as_deref().and_then(parse_wg_endpoint) else {
+      return Vec::new();
+    };
+
+    // Preserve the legacy single-peer outbound's catch-all routing.
+    let mut peer_config = json!({
+      "address": server,
+      "port": port,
+      "public_key": public_key,
+      "allowed_ips": ["0.0.0.0/0", "::/0"],
+    });
+    if let Some(psk) = peer.pre_shared_key.filter(|s| !s.is_empty()) {
+      peer_config["pre_shared_key"] = json!(psk);
+    }
+    if let Some(reserved) = peer.reserved {
+      peer_config["reserved"] = json!(reserved);
+    }
+    if let Some(keepalive) = peer.keepalive.or(interface_keepalive) {
+      peer_config["persistent_keepalive_interval"] = json!(keepalive);
+    }
+
+    let mut endpoint = json!({
+      "type": "wireguard",
+      "address": addresses,
+      "private_key": private_key,
+      "peers": [peer_config],
+    });
+    if let Some(mtu) = mtu.filter(|m| *m > 0) {
+      endpoint["mtu"] = json!(mtu);
+    }
+    let name = if multi {
+      format!("WireGuard {server}:{port} #{}", i + 1)
+    } else {
+      format!("WireGuard {server}:{port}")
+    };
+    nodes.push(make_node("wireguard", name, server, port, endpoint));
+  }
+  nodes
+}
+
 pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
@@ -741,6 +985,16 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
 
   let mut nodes = Vec::new();
   let mut seen_ids = HashSet::new();
+
+  // WireGuard .conf import (one node per [Peer] section).
+  let lower_head = trimmed.to_ascii_lowercase();
+  if lower_head.contains("[interface]") && lower_head.contains("[peer]") {
+    let nodes = parse_wireguard_conf(trimmed);
+    if nodes.is_empty() {
+      return Err("WireGuard 配置解析失败：缺少 PrivateKey / Address，或某个 [Peer] 缺少 PublicKey / Endpoint".to_string());
+    }
+    return Ok(nodes);
+  }
 
   if trimmed.starts_with('{') {
     if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
@@ -752,7 +1006,7 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
           let lower = proto.to_ascii_lowercase();
           if !matches!(
             lower.as_str(),
-            "vmess" | "vless" | "shadowsocks" | "trojan" | "hysteria2" | "tuic" | "socks" | "http"
+            "vmess" | "vless" | "shadowsocks" | "trojan" | "hysteria2" | "tuic" | "socks" | "http" | "wireguard"
           ) {
             continue;
           }
@@ -808,7 +1062,7 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
   }
 
   if nodes.is_empty() {
-    return Err("未能从订阅内容中解析出支持的节点（支持 Clash YAML / Base64 URI / sing-box JSON）".to_string());
+    return Err("未能从订阅内容中解析出支持的节点（支持 Clash YAML / Base64 URI / sing-box JSON / WireGuard .conf）".to_string());
   }
   Ok(nodes)
 }
@@ -1074,7 +1328,7 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
   None
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(desktop, test, target_os = "android"))]
 fn build_bypass_dns_block() -> Value {
   json!({
     "servers": [
@@ -1223,7 +1477,27 @@ pub fn resolve_relay_outbound(
   })
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(desktop, test, target_os = "android"))]
+fn push_singbox_egress(
+  outbound: serde_json::Map<String, Value>,
+  outbounds: &mut Vec<Value>,
+  endpoints: &mut Vec<Value>,
+  rules: &mut Vec<Value>,
+) {
+  let outbound = Value::Object(outbound);
+  if outbound["type"] == "wireguard" && outbound.get("address").is_some() {
+    // WireGuard endpoints can also receive connections from a peer.
+    rules.push(json!({
+      "inbound": [outbound["tag"]],
+      "action": "reject",
+    }));
+    endpoints.push(outbound);
+  } else {
+    outbounds.push(outbound);
+  }
+}
+
+#[cfg(any(desktop, test, target_os = "android"))]
 #[allow(dead_code)]
 pub fn build_singbox_config(
   entries: &[(u16, &SubscriptionNode, bool)],
@@ -1232,7 +1506,7 @@ pub fn build_singbox_config(
   build_singbox_config_full(entries, None, None, &[], bypass_iface)
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(desktop, test, target_os = "android"))]
 pub fn build_singbox_config_full(
   entries: &[(u16, &SubscriptionNode, bool)],
   relay: Option<&RelayOutboundSpec>,
@@ -1242,6 +1516,7 @@ pub fn build_singbox_config_full(
 ) -> Value {
   let mut inbounds = Vec::with_capacity(entries.len() + chained.len() + 1);
   let mut outbounds = Vec::with_capacity(entries.len() + chained.len() + 3);
+  let mut endpoints = Vec::new();
   let mut rules = Vec::with_capacity(entries.len() + chained.len() + 1);
   let mut any_bypass = false;
 
@@ -1265,11 +1540,11 @@ pub fn build_singbox_config_full(
         any_bypass = true;
       }
     }
-    outbounds.push(Value::Object(ob));
     rules.push(json!({
       "inbound": [in_tag],
       "outbound": out_tag,
     }));
+    push_singbox_egress(ob, &mut outbounds, &mut endpoints, &mut rules);
   }
 
   if let Some(relay_spec) = relay {
@@ -1285,7 +1560,7 @@ pub fn build_singbox_config_full(
         any_bypass = true;
       }
     }
-    outbounds.push(Value::Object(ob));
+    push_singbox_egress(ob, &mut outbounds, &mut endpoints, &mut rules);
 
     if let Some(rp) = relay_port {
       inbounds.push(json!({
@@ -1337,6 +1612,7 @@ pub fn build_singbox_config_full(
     "log": { "level": "error" },
     "inbounds": inbounds,
     "outbounds": outbounds,
+    "endpoints": endpoints,
     "route": {
       "rules": rules,
       "final": "direct",
@@ -1350,13 +1626,15 @@ pub fn build_singbox_config_full(
   root
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(desktop, test, target_os = "android"))]
 pub fn build_singbox_test_config(
   nodes: &[&SubscriptionNode],
   clash_api_port: u16,
   bypass_iface: Option<&str>,
 ) -> Value {
   let mut outbounds = Vec::with_capacity(nodes.len() + 2);
+  let mut endpoints = Vec::new();
+  let mut rules = Vec::new();
   for (idx, node) in nodes.iter().enumerate() {
     let out_tag = format!("out_{idx}");
     let mut ob = match node.outbound.clone() {
@@ -1367,7 +1645,7 @@ pub fn build_singbox_test_config(
     if let Some(iface) = bypass_iface {
       ob.insert("bind_interface".to_string(), json!(iface));
     }
-    outbounds.push(Value::Object(ob));
+    push_singbox_egress(ob, &mut outbounds, &mut endpoints, &mut rules);
   }
   outbounds.push(json!({
     "type": "direct",
@@ -1384,9 +1662,11 @@ pub fn build_singbox_test_config(
   let route = match bypass_iface {
     Some(iface) => json!({
       "default_interface": iface,
+      "rules": rules,
       "final": "direct",
     }),
     None => json!({
+      "rules": rules,
       "final": "direct",
     }),
   };
@@ -1395,6 +1675,7 @@ pub fn build_singbox_test_config(
     "log": { "level": "error" },
     "inbounds": [],
     "outbounds": outbounds,
+    "endpoints": endpoints,
     "route": route,
     "experimental": {
       "clash_api": {
@@ -1426,7 +1707,14 @@ pub struct PoolLocalNode {
   pub url: Url,
 }
 
-#[cfg(desktop)]
+// The in-app sing-box runtime. It runs on desktop and on Android with the
+// exact same semantics: the sing-box core is spawned as a child process
+// (`sing-box run -c <config>`) serving localhost `mixed` inbounds, one per
+// pool node, which the app's own sessions use as their proxy. No TUN, no
+// VpnService, no system traffic. On Android the binary comes from the
+// account-session plugin (Android-installed from the APK); see
+// `ensure_mobile_singbox_binary`.
+#[cfg(any(desktop, target_os = "android"))]
 mod desktop_runtime {
   use super::*;
   use std::collections::HashMap;
@@ -1447,7 +1735,52 @@ mod desktop_runtime {
     OnceLock::new();
   static RELAY_LOCAL_URL: OnceLock<std::sync::RwLock<Option<Url>>> = OnceLock::new();
 
+  /// Cached path of the extracted sing-box core on Android (see
+  /// `ensure_mobile_singbox_binary`). The plugin call is async, so the
+  /// path is resolved once by the async entry points and cached for the
+  /// sync `resolve_singbox_binary`.
+  #[cfg(target_os = "android")]
+  static MOBILE_SINGBOX_BIN: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+  #[cfg(target_os = "android")]
+  fn mobile_singbox_binary_path() -> Option<PathBuf> {
+    MOBILE_SINGBOX_BIN
+      .get()?
+      .lock()
+      .ok()?
+      .clone()
+      .filter(|p| p.is_file())
+  }
+
+  #[cfg(target_os = "android")]
+  pub async fn ensure_mobile_singbox_binary(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(path) = mobile_singbox_binary_path() {
+      return Ok(path);
+    }
+    let path = crate::platform::mobile::ensure_sing_box_binary(app).await?;
+    if !path.is_file() {
+      return Err("内置 sing-box 核心安装后未找到可执行文件".to_string());
+    }
+    let slot = MOBILE_SINGBOX_BIN.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+      *guard = Some(path.clone());
+    }
+    Ok(path)
+  }
+
   pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
+    // Android: the Kotlin plugin verifies the installed core against the
+    // APK. The path is cached by `ensure_mobile_singbox_binary` (called by the
+    // async entry points before resolving). There is no exe-neighborhood
+    // or PATH lookup on mobile.
+    #[cfg(target_os = "android")]
+    {
+      if let Some(path) = mobile_singbox_binary_path() {
+        return Ok(path);
+      }
+      return Err("内置 sing-box 核心未安装，请重试同步代理池".to_string());
+    }
+
     #[cfg(windows)]
     let exe_name = "sing-box.exe";
     #[cfg(not(windows))]
@@ -1628,6 +1961,37 @@ mod desktop_runtime {
     Ok(dir)
   }
 
+  struct RuntimeConfig(PathBuf);
+
+  impl RuntimeConfig {
+    fn write(app: &AppHandle, config: &Value) -> Result<Self, String> {
+      use std::io::Write;
+
+      let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
+      let path = runtime_dir(app)?.join(format!("sing-box-{}.json", uuid::Uuid::new_v4()));
+      let mut options = std::fs::OpenOptions::new();
+      options.create_new(true).write(true);
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+      }
+      let mut file = options.open(&path).map_err(|e| format!("创建 sing-box 配置失败: {e}"))?;
+      let config = Self(path);
+      let written = file.write_all(&bytes);
+      drop(file);
+      written.map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+      Ok(config)
+    }
+  }
+
+  impl Drop for RuntimeConfig {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_file(&self.0);
+    }
+  }
+
   fn detect_physical_bypass_interface() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -1794,6 +2158,8 @@ mod desktop_runtime {
     let total_ports = flat_items.len()
       + if relay_spec.is_some() { 1 } else { 0 }
       + chained_specs.len();
+    #[cfg(target_os = "android")]
+    ensure_mobile_singbox_binary(app).await?;
     let bin = resolve_singbox_binary()?;
     let ports = allocate_free_ports(total_ports)?;
 
@@ -1825,18 +2191,16 @@ mod desktop_runtime {
       &chained_entries,
       bypass_iface.as_deref(),
     );
-    let cfg_path = runtime_dir(app)?.join("sing-box-runtime.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+    let config = RuntimeConfig::write(app, &cfg_json)?;
 
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
+    let mut child = spawn_singbox_process(&bin, &config.0)?;
     if let Err(err) = wait_port_ready(ports[0], &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       return Err(err);
     }
+
+    drop(config);
 
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
     for ((pid, node, _), port) in flat_items.iter().zip(pool_ports.iter()) {
@@ -1888,6 +2252,8 @@ mod desktop_runtime {
     entry_url: &str,
   ) -> Result<crate::platform::ProxyTestResult, String> {
     let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
+    #[cfg(target_os = "android")]
+    ensure_mobile_singbox_binary(app).await?;
     let bin = resolve_singbox_binary()?;
     let port = *allocate_free_ports(1)?
       .first()
@@ -1909,25 +2275,16 @@ mod desktop_runtime {
       &chained,
       bypass_iface.as_deref(),
     );
-    let cfg_path = runtime_dir(app)?.join("sing-box-chain-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
+    let config = RuntimeConfig::write(app, &cfg_json)?;
 
-    let mut child = match spawn_singbox_process(&bin, &cfg_path) {
-      Ok(c) => c,
-      Err(err) => {
-        let _ = std::fs::remove_file(&cfg_path);
-        return Err(err);
-      }
-    };
+    let mut child = spawn_singbox_process(&bin, &config.0)?;
     if let Err(err) = wait_port_ready(port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+
+    drop(config);
 
     let local_proxy = format!("http://127.0.0.1:{port}");
     let (res, exit_info) = tokio::join!(
@@ -1937,7 +2294,6 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
 
     let mut result = res?;
     let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
@@ -1969,6 +2325,8 @@ mod desktop_runtime {
       return Ok(Vec::new());
     }
 
+    #[cfg(target_os = "android")]
+    ensure_mobile_singbox_binary(app).await?;
     let bin = resolve_singbox_binary()?;
     let clash_api_port = *allocate_free_ports(1)?
       .first()
@@ -1979,19 +2337,16 @@ mod desktop_runtime {
       None
     };
     let cfg_json = build_singbox_test_config(&active, clash_api_port, bypass_iface.as_deref());
-    let cfg_path = runtime_dir(app)?.join("sing-box-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入测速配置失败: {e}"))?;
+    let config = RuntimeConfig::write(app, &cfg_json)?;
 
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
+    let mut child = spawn_singbox_process(&bin, &config.0)?;
     if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+
+    drop(config);
 
     let client = crate::platform::new_reqwest_client_builder()
       .no_proxy()
@@ -2057,40 +2412,39 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
     Ok(results)
   }
 }
 
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "android"))]
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 pub fn get_pool_local_nodes(_pool_id: &str) -> Vec<PoolLocalNode> {
   Vec::new()
 }
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 pub fn get_pool_local_proxies(_pool_id: &str) -> Vec<Url> {
   Vec::new()
 }
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 pub fn get_chained_account_proxy(_account_uuid: &str) -> Option<Url> {
   None
 }
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 #[allow(dead_code)]
 pub fn get_relay_local_proxy() -> Option<Url> {
   None
 }
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 pub async fn probe_chained_proxy_temp(
   _app: &tauri::AppHandle,
   _relay_spec: &RelayOutboundSpec,
@@ -2100,12 +2454,154 @@ pub async fn probe_chained_proxy_temp(
   Err("当前平台不支持内置 sing-box 二级链式代理测试".to_string())
 }
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 pub fn shutdown_all() {}
 
 #[cfg(all(test, desktop))]
 mod tests {
   use super::*;
+
+  #[test]
+  fn parse_wireguard_conf_builds_singbox_endpoint() {
+    let conf = "[Interface]\nPrivateKey = aGVsbG8td29ybGQtdGVzdC1wcml2YXRlLWtleS0xMjM0NTY=\nAddress = 10.8.0.2/32\nMTU = 1280\n\n[Peer]\nPublicKey = dGVzdC1wdWJsaWMta2V5LWZvci13aXJlZ3VhcmQtMTIzNDU=\nPresharedKey = cHNrLXRlc3QtMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=\nEndpoint = wg.example.com:51820\nAllowedIPs = 0.0.0.0/0\n";
+    let nodes = parse_subscription_content(conf).expect("wireguard conf should parse");
+    assert_eq!(nodes.len(), 1);
+    let node = &nodes[0];
+    assert_eq!(node.protocol, "wireguard");
+    assert_eq!(node.server, "wg.example.com");
+    assert_eq!(node.port, 51820);
+    assert_eq!(node.outbound["type"], json!("wireguard"));
+    assert_eq!(node.outbound["address"], json!(["10.8.0.2/32"]));
+    assert_eq!(node.outbound["mtu"], json!(1280));
+    assert!(node.outbound["peers"][0].get("pre_shared_key").is_some());
+
+    // Flattened paste (newlines stripped by a single-line input) must parse too.
+    let flat = conf.replace('\n', " ");
+    let flat_nodes = parse_subscription_content(&flat).expect("flattened conf should parse");
+    assert_eq!(flat_nodes.len(), 1);
+    assert_eq!(flat_nodes[0].server, "wg.example.com");
+  }
+
+  /// Run `sing-box check` on a generated config when the binary resolves.
+  /// Prints whether the check ran so a silently skipped check is visible.
+  fn assert_singbox_check(cfg: &Value, label: &str) {
+    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
+      eprintln!("sing-box check ({label}): running with {}", bin.display());
+      let tmp = std::env::temp_dir().join(format!("singbox-test-{}.json", uuid::Uuid::new_v4()));
+      std::fs::write(&tmp, serde_json::to_vec_pretty(cfg).unwrap()).unwrap();
+      let status = std::process::Command::new(&bin)
+        .arg("check")
+        .arg("-c")
+        .arg(&tmp)
+        .status()
+        .unwrap();
+      let _ = std::fs::remove_file(&tmp);
+      assert!(status.success(), "sing-box check failed for {label}");
+    } else {
+      eprintln!("sing-box check ({label}): skipped (binary not found)");
+    }
+  }
+
+  #[test]
+  fn parse_wireguard_conf_normalizes_bare_address() {
+    let conf = "[Interface]\nPrivateKey = aGVsbG8td29ybGQtdGVzdC1wcml2YXRlLWtleS0xMjM0NTY=\nAddress = 10.8.0.2, 2001:db8::2\nMTU = 1280\n\n[Peer]\nPublicKey = dGVzdC1wdWJsaWMta2V5LWZvci13aXJlZ3VhcmQtMTIzNDU=\nEndpoint = wg.example.com:51820\n";
+    let nodes = parse_subscription_content(conf).expect("bare-address conf should parse");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+      nodes[0].outbound["address"],
+      json!(["10.8.0.2/32", "2001:db8::2/128"])
+    );
+    let cfg = build_singbox_config(&[(18000, &nodes[0], true)], None);
+    assert_singbox_check(&cfg, "bare address");
+  }
+
+  #[test]
+  fn wireguard_conf_preserves_keepalive_in_pool_relay_and_probe() {
+    let conf = "[Interface]\nPrivateKey = aGVsbG8td29ybGQtdGVzdC1wcml2YXRlLWtleS0xMjM0NTY=\nAddress = 10.8.0.2/32\n\n[Peer]\nPublicKey = dGVzdC1wdWJsaWMta2V5LWZvci13aXJlZ3VhcmQtMTIzNDU=\nEndpoint = wg.example.com:51820\nPersistentKeepalive = 25\n";
+    for (input, expected) in [
+      (conf.to_string(), Some(25)),
+      (
+        conf.replace("[Peer]", "PersistentKeepalive = 60\n[Peer]")
+          .replace("PersistentKeepalive = 25", "PersistentKeepalive = 0"),
+        Some(0),
+      ),
+      (
+        conf.replace("[Peer]", "PersistentKeepalive = 60\n[Peer]")
+          .replace("PersistentKeepalive = 25\n", ""),
+        Some(60),
+      ),
+      (conf.replace("PersistentKeepalive = 25\n", ""), None),
+    ] {
+      let nodes = parse_subscription_content(&input).expect("keepalive conf should parse");
+      assert_eq!(nodes.len(), 1);
+      let relay = RelayOutboundSpec {
+        outbound: nodes[0].outbound.clone(),
+        bypass_tun: false,
+        label: "fixture".to_string(),
+      };
+      let chain = ChainedAccountSpec {
+        account_uuid: "fixture".to_string(),
+        landing_url: "http://proxy.example.test:18005".to_string(),
+      };
+      let pool = build_singbox_config(&[(18000, &nodes[0], false)], None);
+      let relay = build_singbox_config_full(&[], Some(&relay), Some(18001), &[(18002, &chain)], None);
+      let probe = build_singbox_test_config(&[&nodes[0]], 18003, None);
+      assert_eq!(relay["outbounds"][0]["detour"], "out_relay");
+      for (cfg, tag, label) in [
+        (&pool, "out_0", "keepalive pool"),
+        (&relay, "out_relay", "keepalive relay and chain"),
+        (&probe, "out_0", "keepalive probe"),
+      ] {
+        let endpoint = &cfg["endpoints"][0];
+        assert_eq!(endpoint["tag"], tag);
+        let actual = endpoint["peers"][0].get("persistent_keepalive_interval");
+        assert_eq!(actual, expected.map(|value| json!(value)).as_ref());
+        assert!(cfg["route"]["rules"].as_array().unwrap().iter().any(|rule| {
+          rule["inbound"] == json!([tag]) && rule["action"] == "reject"
+        }));
+        assert_singbox_check(cfg, label);
+      }
+    }
+    // A malformed keepalive must fail the import instead of slipping through.
+    for invalid in ["abc", "-1", "65536"] {
+      let bad = conf.replace("PersistentKeepalive = 25", &format!("PersistentKeepalive = {invalid}"));
+      assert!(parse_subscription_content(&bad).is_err());
+    }
+  }
+
+  #[test]
+  fn parse_wireguard_conf_multi_peer_returns_one_node_per_peer() {
+    let conf = "[Interface]\nPrivateKey = aGVsbG8td29ybGQtdGVzdC1wcml2YXRlLWtleS0xMjM0NTY=\nAddress = 10.8.0.2/32\nMTU = 1280\n\n[Peer]\nPublicKey = dGVzdC1wdWJsaWMta2V5LWZvci13aXJlZ3VhcmQtMTIzNDU=\nEndpoint = wg1.example.com:51820\n\n[Peer]\nPublicKey = cGVlci0yLXB1YmxpYy1rZXktdGVzdC0xMjM0NTY3ODkw\nPresharedKey = cGVlci0yLXBza3Rlc3QxMjM0NTY3ODkwYWJjZGVmZ2hpag==\nEndpoint = [2001:db8::1]:51821\nPersistentKeepalive = 25\n";
+    let nodes = parse_subscription_content(conf).expect("multi-peer conf should parse");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].name, "WireGuard wg1.example.com:51820 #1");
+    assert_eq!(nodes[0].server, "wg1.example.com");
+    assert_eq!(nodes[0].port, 51820);
+    assert_eq!(nodes[1].name, "WireGuard 2001:db8::1:51821 #2");
+    assert_eq!(nodes[1].server, "2001:db8::1");
+    assert_eq!(nodes[1].port, 51821);
+    assert_eq!(
+      nodes[1].outbound["peers"][0]["public_key"],
+      json!("cGVlci0yLXB1YmxpYy1rZXktdGVzdC0xMjM0NTY3ODkw")
+    );
+    assert!(nodes[1].outbound["peers"][0].get("pre_shared_key").is_some());
+    let cfg = build_singbox_config(
+      &nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (18000 + i as u16, n, true))
+        .collect::<Vec<_>>(),
+      None,
+    );
+    assert_singbox_check(&cfg, "multi-peer conf");
+    // A conf whose second peer lacks an endpoint must fail loudly, not
+    // silently import only the first peer.
+    let broken = conf.replace("Endpoint = [2001:db8::1]:51821\n", "");
+    assert!(
+      parse_subscription_content(&broken).is_err(),
+      "incomplete second peer should fail the import"
+    );
+  }
 
   #[test]
   fn parse_clash_yaml_supports_all_major_protocols() {
@@ -2345,5 +2841,52 @@ default            192.168.1.1        UGScIg                en0
       let _ = std::fs::remove_file(&tmp);
       assert!(status.success(), "sing-box check failed for 2-hop chain config");
     }
+  }
+
+  #[test]
+  fn saved_legacy_wireguard_keeps_outbound_format() {
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let node = make_node(
+      "wireguard",
+      "legacy".to_string(),
+      "wg.example.test".to_string(),
+      51820,
+      json!({
+        "type": "wireguard",
+        "server": "wg.example.test",
+        "server_port": 51820,
+        "local_address": ["10.8.0.2/32"],
+        "private_key": base64.encode([1_u8; 32]),
+        "peer_public_key": base64.encode([2_u8; 32]),
+      }),
+    );
+    let cfg = build_singbox_config(&[(18004, &node, false)], None);
+    assert_eq!(cfg["endpoints"], json!([]));
+    assert_eq!(cfg["outbounds"][0]["tag"], "out_0");
+    assert_eq!(cfg["outbounds"][0]["type"], "wireguard");
+    assert!(cfg["outbounds"][0].get("persistent_keepalive_interval").is_none());
+    assert_singbox_check(&cfg, "legacy WireGuard");
+  }
+
+  #[test]
+  fn build_singbox_config_wireguard_runtime_is_valid() {
+    // The exact config shape the Android runtime feeds to
+    // `sing-box run -c`: one localhost `mixed` inbound routing to one
+    // WireGuard endpoint. Validated with `sing-box check` when the
+    // binary resolves (Linux dev/CI); the Android core is the same
+    // sing-box 1.11.4 build, so a passing check here covers the config.
+    let conf = "[Interface]\nPrivateKey = aGVsbG8td29ybGQtdGVzdC1wcml2YXRlLWtleS0xMjM0NTY=\nAddress = 10.8.0.2/32\nMTU = 1280\n\n[Peer]\nPublicKey = dGVzdC1wdWJsaWMta2V5LWZvci13aXJlZ3VhcmQtMTIzNDU=\nEndpoint = wg.example.com:51820\nAllowedIPs = 0.0.0.0/0\n";
+    let nodes = parse_subscription_content(conf).expect("wireguard conf should parse");
+    assert_eq!(nodes.len(), 1);
+    let cfg = build_singbox_config(&[(18001, &nodes[0], false)], None);
+    assert_eq!(cfg["inbounds"][0]["type"], json!("mixed"));
+    assert_eq!(cfg["inbounds"][0]["listen"], json!("127.0.0.1"));
+    assert_eq!(cfg["inbounds"][0]["listen_port"], json!(18001));
+    assert_eq!(cfg["endpoints"][0]["type"], json!("wireguard"));
+    assert_eq!(cfg["endpoints"][0]["peers"][0]["address"], json!("wg.example.com"));
+    assert_eq!(cfg["endpoints"][0]["peers"][0]["port"], json!(51820));
+    assert_eq!(cfg["route"]["rules"][0]["inbound"], json!(["in_0"]));
+    assert_eq!(cfg["route"]["rules"][0]["outbound"], json!("out_0"));
+    assert_singbox_check(&cfg, "wireguard runtime");
   }
 }

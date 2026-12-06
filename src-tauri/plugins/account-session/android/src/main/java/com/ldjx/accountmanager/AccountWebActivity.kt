@@ -118,6 +118,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    private var proxyOverrideTouched = false
+    private val webViewProxyOwner = Any()
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -1143,7 +1145,7 @@ class AccountWebActivity : AppCompatActivity() {
         cancelDownloadBannerTimer()
         cancelPendingWebPermissionRequest()
         releaseSessionViews()
-        clearAndroidProxyOverride()
+        clearAndroidProxyOverride { GroupTurnWebViews.releaseVisible(webViewProxyOwner) }
         downloadExecutor.shutdownNow()
         AccountSessionCoordinator.detachActivity(this)
         if (!closingFromManager && isFinishing && spec != null) {
@@ -1432,6 +1434,19 @@ class AccountWebActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
+        if (!GroupTurnWebViews.acquireVisible(webViewProxyOwner)) {
+            AccountSessionCoordinator.emitSessionFailed(
+                spec.switchSeq,
+                spec.viewInstanceId,
+                AccountSessionLanguage.text(
+                    "请等待群聊回复完成后再打开账号页面",
+                    "Wait for the group turn to finish before opening an account page",
+                ),
+            )
+            closingFromManager = true
+            finish()
+            return
+        }
         releaseSessionViews(keepPage = true)
 
         currentSpec = spec
@@ -1743,6 +1758,7 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("*.localhost")
                     .build()
                 proxyOverrideApplied = true
+                proxyOverrideTouched = true
                 ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
             } else if (proxyOverrideApplied) {
                 proxyOverrideApplied = false
@@ -1756,15 +1772,14 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
-    private fun clearAndroidProxyOverride() {
-        if (!proxyOverrideApplied || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+    private fun clearAndroidProxyOverride(onCleared: () -> Unit) {
+        if (!proxyOverrideTouched) {
+            onCleared()
             return
         }
         proxyOverrideApplied = false
-        try {
-            ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
-        } catch (_: Throwable) {
-        }
+        val executor = java.util.concurrent.Executor { uiHandler.post(it) }
+        runCatching { ProxyController.getInstance().clearProxyOverride(executor) { onCleared() } }
     }
 
     private fun ownsMainView(view: WebView, spec: AndroidAccountSessionSpec) =
@@ -2032,7 +2047,6 @@ class AccountWebActivity : AppCompatActivity() {
 
     fun closeAndFinishFromManager(keepPage: Boolean = false) {
         closingFromManager = true
-        clearAndroidProxyOverride()
         releaseSessionViews(keepPage)
         if (!isFinishing) {
             finish()
@@ -2042,7 +2056,6 @@ class AccountWebActivity : AppCompatActivity() {
     private fun returnToAccountList() {
         val spec = currentSpec
         closingFromManager = true
-        clearAndroidProxyOverride()
         releaseSessionViews(keepPage = true)
         if (spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)

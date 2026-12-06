@@ -640,19 +640,19 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
 
 const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
   {
-    name: "极致简洁中文",
-    description: "约束各成员直接给结论和关键点，禁止寒暄和铺垫。",
-    content: "统一使用简体中文回复；直接给结论、关键依据和可执行方案，禁止客套和冗余铺垫。",
+    name: "Ringkas Bahasa Indonesia",
+    description: "Minta setiap anggota langsung menyampaikan kesimpulan dan poin utama, tanpa pembukaan.",
+    content: "Balas selalu dalam Bahasa Indonesia; langsung beri kesimpulan, dasar utama, dan langkah yang bisa dieksekusi, tanpa basa-basi.",
   },
   {
-    name: "架构与风险评审",
-    description: "从稳定性、边界情况、安全性和性能四个维度输出意见。",
-    content: "分析技术方案时优先检查边界情况、并发竞争、权限安全与资源占用，明确指出取舍与潜在风险。",
+    name: "Tinjauan Arsitektur dan Risiko",
+    description: "Tinjau stabilitas, kasus tepi, keamanan, dan performa.",
+    content: "Tinjau solusi teknis dengan memeriksa kasus tepi, race condition, keamanan izin, dan pemakaian resource; sampaikan trade-off dan potensi risikonya dengan jelas.",
   },
   {
-    name: "交叉事实核查",
-    description: "要求先指出前序发言或前提中的漏洞，再补充新结论。",
-    content: "若共享上下文或前序成员发言存在矛盾、假设漏洞或遗漏，请先指出修正，再给出补充判断。",
+    name: "Verifikasi Silang Fakta",
+    description: "Identifikasi celah pada balasan atau asumsi sebelumnya sebelum menambahkan kesimpulan baru.",
+    content: "Jika konteks bersama atau ucapan anggota sebelumnya mengandung kontradiksi, asumsi yang lemah, atau hal yang terlewat, tunjukkan dulu koreksinya, baru berikan penilaian tambahan.",
   },
 ];
 
@@ -2044,7 +2044,7 @@ async function openCommunityModal(force = false): Promise<void> {
 }
 
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="叠号" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
+  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="Muse Talk" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
 }
 
 function renderDesktopLeftRail(state: ManagerSnapshot): string {
@@ -4779,6 +4779,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <select id="modal-language-select" class="modal-input setting-select">
               <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
               <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
+              <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
             </select>
           </label>
           <div class="notify-sound-panel">
@@ -5271,14 +5272,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <div class="skill-card-head">
                   <label class="skill-toggle-label">
                     <input type="checkbox" data-toggle-skill-id="${escapeHtml(s.id)}" ${s.enabled ? "checked" : ""} ${saving ? "disabled" : ""} />
-                    <span class="skill-card-name">${escapeHtml(s.name)}</span>
+                    <span class="skill-card-name">${escapeHtml(t(s.name))}</span>
                   </label>
                   <div class="skill-card-ops">
                     <button class="mini-btn" data-edit-skill-id="${escapeHtml(s.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
                     <button class="mini-btn danger-text" data-delete-skill-id="${escapeHtml(s.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                   </div>
                 </div>
-                <div class="skill-card-desc">${escapeHtml(s.description || s.content)}</div>
+                <div class="skill-card-desc">${escapeHtml(t(s.description || s.content))}</div>
               </div>
             `
               )
@@ -5691,7 +5692,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   activeTab === "sub"
                     ? `
                       <div class="sync-inline-row">
-                        <input id="pool-sub-url-input" class="modal-input" maxlength="2048" placeholder="${tHtml("粘贴机场订阅链接（Clash / Base64）或 vless:// / ss:// 节点链接")}" value="${escapeHtml(ppModal.subUrlDraft)}" autocomplete="off" spellcheck="false" ${busyPool ? "disabled" : ""} />
+                        <input id="pool-sub-url-input" class="modal-input" maxlength="8192" placeholder="${tHtml("粘贴机场订阅链接（Clash / Base64）、vless:// / ss:// 节点链接或 WireGuard .conf 内容")}" value="${escapeHtml(ppModal.subUrlDraft)}" autocomplete="off" spellcheck="false" ${busyPool ? "disabled" : ""} />
                         <button id="pool-sub-fetch-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${subFetching ? t("解析中...") : t("拉取解析")}</button>
                       </div>
                       ${
@@ -5728,7 +5729,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               }
                             </div>
                           `
-                          : `<div class="modal-hint">${tHtml("支持 vmess / vless / ss / trojan / hysteria2 / tuic。仅监听本机随机端口供绑定账号使用，不改系统代理。")}</div>`
+                          : `<div class="modal-hint">${tHtml("支持 vmess / vless / ss / trojan / hysteria2 / tuic / WireGuard（粘贴 .conf 内容导入）。仅监听本机随机端口供绑定账号使用，不改系统代理。")}</div>`
                       }
                     `
                     : `
@@ -5900,18 +5901,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ? `<div class="modal-hint">${tHtml("暂无模板，可在下方新增。")}</div>`
                 : templates
                     .map(
-                      (t) => `
+                      (tpl) => `
                     <div class="tpl-item">
                       <div class="tpl-item-main">
                         <div class="tpl-item-head">
-                          <code class="tpl-shortcut">/${escapeHtml(t.shortcut)}</code>
-                          <span class="tpl-title">${escapeHtml(t.title)}</span>
+                          <code class="tpl-shortcut">/${escapeHtml(tpl.shortcut)}</code>
+                          <span class="tpl-title">${escapeHtml(t(tpl.title))}</span>
                         </div>
-                        <div class="tpl-preview">${escapeHtml(t.content)}</div>
+                        <div class="tpl-preview">${escapeHtml(t(tpl.content))}</div>
                       </div>
                       <div class="tpl-item-ops">
-                        <button class="mini-btn" data-edit-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
-                        <button class="mini-btn danger" data-delete-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
+                        <button class="mini-btn" data-edit-tpl-id="${escapeHtml(tpl.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
+                        <button class="mini-btn danger" data-delete-tpl-id="${escapeHtml(tpl.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                       </div>
                     </div>
                   `
@@ -6256,7 +6257,7 @@ function renderAccountRowHtml(
       : acc.autoAlias
         ? t("尚未登录，点击前往登录")
         : t("登录已失效，点击重新登录");
-    compactSubHtml = `<div class="account-sub auth-logged-out"><span class="auth-dot-inline"></span><span class="quota-label-text">${loginHint}</span></div>`;
+    compactSubHtml = `<div class="account-sub auth-logged-out"><span class="auth-dot-inline"></span><span class="quota-label-text">${loginHint}</span><button class="inline-relogin-btn" type="button">${tHtml("打开登录页")}</button></div>`;
   } else if (hasPageError) {
     compactSubHtml = `<div class="account-sub auth-page-error"><span class="auth-dot-inline error"></span><span class="quota-label-text">${escapeHtml(tBackend(pageError!))}</span><button class="inline-relogin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("清理重登")}</button></div>`;
   } else if (!hasDetail) {
@@ -7271,12 +7272,12 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
                       <div class="direct-approval-title">${tHtml("需要授权确认")}</div>
-                      <div class="direct-approval-summary">${escapeHtml(msg.pendingApproval.summary)}</div>
+                      <div class="direct-approval-summary">${escapeHtml(tBackend(msg.pendingApproval.summary))}</div>
                       <div class="direct-approval-actions">
                         ${msg.pendingApproval.options
                           .map(
                             (opt) =>
-                              `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
+                              `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(tBackend(opt.label))}</button>`
                           )
                           .join("")}
                         ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
@@ -10452,10 +10453,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         `<div class="group-mention-group-title">${tHtml("快捷指令模板（↑↓选择 · Enter插入）")}</div>` +
         filtered
           .map(
-            (t, i) => `
+            (tpl, i) => `
           <button class="group-mention-item ${i === activeIdx ? "active" : ""}" data-slash-idx="${i}" type="button">
-            <span class="group-mention-item-label">/${escapeHtml(t.shortcut)} · ${escapeHtml(t.title)}</span>
-            <span class="group-mention-item-sub">${escapeHtml(t.content.slice(0, 48))}</span>
+            <span class="group-mention-item-label">/${escapeHtml(tpl.shortcut)} · ${escapeHtml(t(tpl.title))}</span>
+            <span class="group-mention-item-sub">${escapeHtml(t(tpl.content).slice(0, 48))}</span>
           </button>
         `
           )
@@ -10576,7 +10577,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           {
             label: t("全体成员"),
             sub: t("向全部有效成员转发"),
-            insert: getLanguage() === "en" ? "all" : "全体成员",
+            insert: getLanguage() === "en" ? "all" : getLanguage() === "id" ? "semua" : "全体成员",
           },
           ...groupByMemberCategory(
             state,
@@ -10879,7 +10880,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en") return;
+    if (value !== "zh-CN" && value !== "en" && value !== "id") return;
     setLanguage(value);
     void syncNativeLanguage();
     rerenderPreservingScroll();
