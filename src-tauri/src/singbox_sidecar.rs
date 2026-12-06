@@ -1716,7 +1716,7 @@ pub struct PoolLocalNode {
 // (`sing-box run -c <config>`) serving localhost `mixed` inbounds, one per
 // pool node, which the app's own sessions use as their proxy. No TUN, no
 // VpnService, no system traffic. On Android the binary comes from the
-// account-session plugin (extracted from the APK assets); see
+// account-session plugin (Android-installed from the APK); see
 // `ensure_mobile_singbox_binary`.
 #[cfg(any(desktop, target_os = "android"))]
 mod desktop_runtime {
@@ -1773,8 +1773,8 @@ mod desktop_runtime {
   }
 
   pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
-    // Android: the core is extracted from the APK assets by the Kotlin
-    // plugin and cached by `ensure_mobile_singbox_binary` (called by the
+    // Android: the Kotlin plugin verifies the installed core against the
+    // APK. The path is cached by `ensure_mobile_singbox_binary` (called by the
     // async entry points before resolving). There is no exe-neighborhood
     // or PATH lookup on mobile.
     #[cfg(target_os = "android")]

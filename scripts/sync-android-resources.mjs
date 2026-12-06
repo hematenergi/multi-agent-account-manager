@@ -1,7 +1,6 @@
 import {
   copyFileSync,
   cpSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -32,45 +31,49 @@ if (updatedStrings !== strings) {
   writeFileSync(stringsPath, updatedStrings);
 }
 
-// --- sing-box Android binaries (in-app WireGuard runtime) ---
-// The Tauri Android project is generated fresh by `android init`, so the
-// sing-box cores are verified by scripts/fetch-sing-box.mjs and copied
-// into the generated project's assets dir on every build. The Kotlin side extracts the one
-// matching the device ABI to the app's private files dir and execs it;
-// the Rust runtime spawns it exactly like the desktop sidecar
-// (`sing-box run -c <config>`) with localhost `mixed` inbounds only.
-// APK_TARGET comes from the release workflow (aarch64 | universal); only
-// the ABIs being built are packaged, so the aarch64 APK grows by one
-// binary (~35 MB raw, deflate-compressed inside the APK).
-const SING_BOX_ANDROID = {
-  "aarch64-linux-android": "arm64",
-  "armv7-linux-androideabi": "armv7",
-  "x86_64-linux-android": "amd64",
-  "i686-linux-android": "386",
+// Android extracts native APK entries into the executable nativeLibraryDir.
+const abiByTarget = {
+  "aarch64-linux-android": "arm64-v8a",
+  "armv7-linux-androideabi": "armeabi-v7a",
+  "x86_64-linux-android": "x86_64",
+  "i686-linux-android": "x86",
 };
-
-const apkTarget = process.env.APK_TARGET;
-const singBoxTargets =
-  apkTarget === "aarch64"
-    ? ["aarch64-linux-android"]
-    : Object.keys(SING_BOX_ANDROID);
-execFileSync("node", ["scripts/fetch-sing-box.mjs", "--targets", singBoxTargets.join(",")], {
+const selectedTargets = process.env.APK_TARGET === "aarch64"
+  ? ["aarch64-linux-android"]
+  : Object.keys(abiByTarget);
+execFileSync("node", ["scripts/fetch-sing-box.mjs", "--targets", selectedTargets.join(",")], {
   cwd: repoRoot,
   stdio: "inherit",
 });
 
-const assetsDir = join(repoRoot, "src-tauri", "gen", "android", "app", "src", "main", "assets");
-mkdirSync(assetsDir, { recursive: true });
-for (const [target, abi] of Object.entries(SING_BOX_ANDROID)) {
-  const dest = join(assetsDir, `sing-box-${abi}`);
-  if (!singBoxTargets.includes(target)) {
+const appDir = join(repoRoot, "src-tauri", "gen", "android", "app");
+const gradlePath = join(appDir, "build.gradle.kts");
+const nativePackaging = `    sourceSets.getByName("main").jniLibs.srcDir("src/main/singbox")
+    packaging {
+        jniLibs.useLegacyPackaging = true
+        jniLibs.keepDebugSymbols.add("**/libsing-box.so")
+    }`;
+const gradle = readFileSync(gradlePath, "utf8");
+if (!gradle.includes(nativePackaging)) {
+  const updated = gradle.replace(/^android \{\r?\n/m, `$&${nativePackaging}\n`);
+  if (updated === gradle) {
+    throw new Error("[sing-box] could not configure native packaging in the Android app");
+  }
+  writeFileSync(gradlePath, updated);
+}
+
+for (const oldAsset of ["arm64", "armv7", "amd64", "386"]) {
+  rmSync(join(appDir, "src", "main", "assets", `sing-box-${oldAsset}`), { force: true });
+}
+for (const [target, abi] of Object.entries(abiByTarget)) {
+  const abiDir = join(appDir, "src", "main", "singbox", abi);
+  const dest = join(abiDir, "libsing-box.so");
+  if (!selectedTargets.includes(target)) {
     rmSync(dest, { force: true });
     continue;
   }
   const src = join(repoRoot, "src-tauri", "binaries", `sing-box-${target}`);
-  if (!existsSync(src)) {
-    throw new Error(`[sing-box] expected binary missing after fetch: ${src}`);
-  }
+  mkdirSync(abiDir, { recursive: true });
   copyFileSync(src, dest);
   console.log(`[sing-box] packaged: ${dest}`);
 }
