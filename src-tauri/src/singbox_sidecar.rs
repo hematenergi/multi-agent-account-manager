@@ -1965,6 +1965,37 @@ mod desktop_runtime {
     Ok(dir)
   }
 
+  struct RuntimeConfig(PathBuf);
+
+  impl RuntimeConfig {
+    fn write(app: &AppHandle, config: &Value) -> Result<Self, String> {
+      use std::io::Write;
+
+      let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
+      let path = runtime_dir(app)?.join(format!("sing-box-{}.json", uuid::Uuid::new_v4()));
+      let mut options = std::fs::OpenOptions::new();
+      options.create_new(true).write(true);
+      #[cfg(unix)]
+      {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+      }
+      let mut file = options.open(&path).map_err(|e| format!("创建 sing-box 配置失败: {e}"))?;
+      let config = Self(path);
+      let written = file.write_all(&bytes);
+      drop(file);
+      written.map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+      Ok(config)
+    }
+  }
+
+  impl Drop for RuntimeConfig {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_file(&self.0);
+    }
+  }
+
   fn detect_physical_bypass_interface() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -2164,18 +2195,16 @@ mod desktop_runtime {
       &chained_entries,
       bypass_iface.as_deref(),
     );
-    let cfg_path = runtime_dir(app)?.join("sing-box-runtime.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+    let config = RuntimeConfig::write(app, &cfg_json)?;
 
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
+    let mut child = spawn_singbox_process(&bin, &config.0)?;
     if let Err(err) = wait_port_ready(ports[0], &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       return Err(err);
     }
+
+    drop(config);
 
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
     for ((pid, node, _), port) in flat_items.iter().zip(pool_ports.iter()) {
@@ -2250,25 +2279,16 @@ mod desktop_runtime {
       &chained,
       bypass_iface.as_deref(),
     );
-    let cfg_path = runtime_dir(app)?.join("sing-box-chain-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
+    let config = RuntimeConfig::write(app, &cfg_json)?;
 
-    let mut child = match spawn_singbox_process(&bin, &cfg_path) {
-      Ok(c) => c,
-      Err(err) => {
-        let _ = std::fs::remove_file(&cfg_path);
-        return Err(err);
-      }
-    };
+    let mut child = spawn_singbox_process(&bin, &config.0)?;
     if let Err(err) = wait_port_ready(port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+
+    drop(config);
 
     let local_proxy = format!("http://127.0.0.1:{port}");
     let (res, exit_info) = tokio::join!(
@@ -2278,7 +2298,6 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
 
     let mut result = res?;
     let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
@@ -2322,19 +2341,16 @@ mod desktop_runtime {
       None
     };
     let cfg_json = build_singbox_test_config(&active, clash_api_port, bypass_iface.as_deref());
-    let cfg_path = runtime_dir(app)?.join("sing-box-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入测速配置失败: {e}"))?;
+    let config = RuntimeConfig::write(app, &cfg_json)?;
 
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
+    let mut child = spawn_singbox_process(&bin, &config.0)?;
     if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
       return Err(err);
     }
+
+    drop(config);
 
     let client = crate::platform::new_reqwest_client_builder()
       .no_proxy()
@@ -2400,7 +2416,6 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
     Ok(results)
   }
 }

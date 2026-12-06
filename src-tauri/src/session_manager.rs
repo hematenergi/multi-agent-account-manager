@@ -5009,9 +5009,16 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-  pub fn new(app_data_dir: PathBuf) -> Self {
+  pub fn new(app_data_dir: PathBuf) -> Result<Self, String> {
     let store_path = app_data_dir.join("accounts.json");
-    let loaded = load_or_migrate_store(&store_path);
+    let loaded = load_or_migrate_store(&store_path)?;
+    for legacy_config in [
+      "sing-box-runtime.json",
+      "sing-box-chain-test.json",
+      "sing-box-test.json",
+    ] {
+      let _ = std::fs::remove_file(app_data_dir.join(legacy_config));
+    }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
@@ -5026,7 +5033,7 @@ impl SessionManager {
       })
       .unwrap_or_else(ProviderId::muse);
 
-    Self {
+    Ok(Self {
       current_seq: Arc::new(AtomicU64::new(1)),
       active_view_id: Arc::new(AtomicU64::new(0)),
       view_counter: AtomicU64::new(1),
@@ -5103,7 +5110,7 @@ impl SessionManager {
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
       }),
-    }
+    })
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -6927,7 +6934,7 @@ impl SessionManager {
         None
       };
 
-      let pool = ProxyPool {
+      let mut pool = ProxyPool {
         id: resolved_id.clone(),
         name: name.to_string(),
         proxies: proxies.clone(),
@@ -6938,6 +6945,7 @@ impl SessionManager {
         subscription_updated_at_ms: sub_updated_ms,
         bypass_tun,
       };
+      pool.strip_inline_wireguard_source();
       if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
         locked.store.proxy_pools[pos] = pool;
       } else {
@@ -25944,7 +25952,7 @@ mod tests {
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
     let snap = mgr
       .reorder_accounts("muse", vec![m3.to_string(), m1.to_string(), m2.to_string()])
       .await
@@ -25952,7 +25960,7 @@ mod tests {
     let aliases: Vec<&str> = snap.accounts.iter().map(|a| a.alias.as_str()).collect();
     assert_eq!(aliases, vec!["m3", "h1", "m1", "m2", "h2"]);
 
-    let reloaded = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    let reloaded = SessionManager::new(temp_dir.clone()).unwrap().get_snapshot().await;
     let reloaded_aliases: Vec<&str> = reloaded.accounts.iter().map(|a| a.alias.as_str()).collect();
     assert_eq!(reloaded_aliases, vec!["m3", "h1", "m1", "m2", "h2"]);
 
@@ -26038,7 +26046,7 @@ mod tests {
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
     let locked = mgr.inner.lock().await;
     let valid_key = AccountKey {
       provider_id: ProviderId::muse(),
@@ -26283,7 +26291,7 @@ mod tests {
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
 
     let (_, _, p1, fp1) = mgr
       .build_turn_prompt_for_member(
@@ -26416,7 +26424,7 @@ mod tests {
   async fn hybrid_external_agents_a2a_anti_loop_and_thread_bindings() {
     let temp_dir = std::env::temp_dir().join(format!("maam-hybrid-group-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
 
     let api_snap = mgr
       .upsert_external_agent(
@@ -26617,7 +26625,7 @@ mod tests {
   async fn auto_channel_routing_sticky_quota_switch_cooldown_and_failover() {
     let temp_dir = std::env::temp_dir().join(format!("maam-auto-route-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
 
     let k1 = AccountKey {
       provider_id: ProviderId::muse(),
@@ -26735,7 +26743,7 @@ mod tests {
   async fn resolve_group_dispatch_targets_enforces_same_channel_mutual_exclusion() {
     let temp_dir = std::env::temp_dir().join(format!("maam-auto-mutex-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
 
     let m1 = AccountKey {
       provider_id: ProviderId::muse(),
@@ -26918,7 +26926,7 @@ mod tests {
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
     let vid = 42u64;
     let mut locked = mgr.inner.lock().await;
     #[cfg(desktop)]
@@ -27057,7 +27065,7 @@ mod tests {
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
     let vid = 77u64;
     let mut locked = mgr.inner.lock().await;
     #[cfg(desktop)]
@@ -27265,7 +27273,7 @@ mod tests {
     };
     save_store_atomic(&store_path, &initial).unwrap();
 
-    let mgr = SessionManager::new(temp_dir.clone());
+    let mgr = SessionManager::new(temp_dir.clone()).unwrap();
     let vid = 88u64;
     let mut locked = mgr.inner.lock().await;
     #[cfg(desktop)]
