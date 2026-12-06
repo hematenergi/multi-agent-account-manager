@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -33,9 +34,8 @@ if (updatedStrings !== strings) {
 
 // --- sing-box Android binaries (in-app WireGuard runtime) ---
 // The Tauri Android project is generated fresh by `android init`, so the
-// sing-box cores are fetched (scripts/fetch-sing-box.mjs, skipped when
-// already present in src-tauri/binaries/) and copied into the generated
-// project's assets dir on every build. The Kotlin side extracts the one
+// sing-box cores are verified by scripts/fetch-sing-box.mjs and copied
+// into the generated project's assets dir on every build. The Kotlin side extracts the one
 // matching the device ABI to the app's private files dir and execs it;
 // the Rust runtime spawns it exactly like the desktop sidecar
 // (`sing-box run -c <config>`) with localhost `mixed` inbounds only.
@@ -61,9 +61,13 @@ execFileSync("node", ["scripts/fetch-sing-box.mjs", "--targets", singBoxTargets.
 
 const assetsDir = join(repoRoot, "src-tauri", "gen", "android", "app", "src", "main", "assets");
 mkdirSync(assetsDir, { recursive: true });
-for (const target of singBoxTargets) {
+for (const [target, abi] of Object.entries(SING_BOX_ANDROID)) {
+  const dest = join(assetsDir, `sing-box-${abi}`);
+  if (!singBoxTargets.includes(target)) {
+    rmSync(dest, { force: true });
+    continue;
+  }
   const src = join(repoRoot, "src-tauri", "binaries", `sing-box-${target}`);
-  const dest = join(assetsDir, `sing-box-${SING_BOX_ANDROID[target]}`);
   if (!existsSync(src)) {
     throw new Error(`[sing-box] expected binary missing after fetch: ${src}`);
   }

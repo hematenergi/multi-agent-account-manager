@@ -272,6 +272,7 @@ Buka [GitHub Releases](https://github.com/hematenergi/multi-agent-account-manage
 | macOS | `account-manager-macos-universal.dmg` | Apple Silicon & Intel (macOS 14.0+) |
 | Windows | `account-manager-windows-x64-setup.exe` | x64 (Windows 10 / 11) |
 | Android | `account-manager-android-universal-release.apk` | ABI universal (Android 7.0+) |
+| Android arm64 | `account-manager-android-arm64-release.apk` | Khusus ABI arm64-v8a (Android 7.0+) |
 | iOS | `account-manager-ios-unsigned.ipa` | Paket arm64 tanpa tanda tangan (iOS 17.0+, perlu self-sign) |
 
 > `account-manager-macos-universal.app.tar.gz` hanya dipakai untuk pembaruan otomatis di dalam aplikasi macOS; untuk instalasi pertama, unduh file `.dmg`.
