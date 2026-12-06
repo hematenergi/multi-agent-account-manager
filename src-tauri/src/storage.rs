@@ -1886,9 +1886,10 @@ impl ProxyPool {
     let Some(source) = self.subscription_url.as_deref() else {
       return false;
     };
-    let remote = url::Url::parse(source).is_ok_and(|url| {
-      matches!(url.scheme(), "http" | "https") && url.host().is_some()
-    });
+    let remote = !source.chars().any(char::is_whitespace)
+      && url::Url::parse(source).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host().is_some()
+      });
     let is_conf = source.to_ascii_lowercase().contains("[interface]");
     if !remote && (is_conf || self.subscription_nodes.iter().any(is_wireguard_node)) {
       self.subscription_url = None;
