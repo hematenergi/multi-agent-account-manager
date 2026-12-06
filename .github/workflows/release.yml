@@ -11,6 +11,12 @@ on:
         options: [release, debug]
         default: release
         required: true
+      android_target:
+        description: Android ABI target (aarch64 = HP arm64, kecil; universal = semua ABI, besar)
+        type: choice
+        options: [aarch64, universal]
+        default: aarch64
+        required: false
       publish_release:
         description: Publish GitHub Release
         type: boolean
@@ -84,7 +90,7 @@ jobs:
           dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "叠号" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
+            if hdiutil create -volname "Muse Talk" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
               ok=1
               break
             fi
@@ -109,6 +115,7 @@ jobs:
       NDK_VERSION: 28.2.13676358
       BUILD_TOOLS: 37.0.0
       APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant }}
+      APK_TARGET: ${{ github.ref_type == 'tag' && 'universal' || inputs.android_target }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -136,9 +143,11 @@ jobs:
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
+          TARGET_FLAG=""
+          if [ "$APK_TARGET" = "aarch64" ]; then TARGET_FLAG="--target aarch64"; fi
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci; then
+            if npm run tauri -- android build --debug --apk --ci $TARGET_FLAG; then
               ok=1
               break
             fi
@@ -152,9 +161,11 @@ jobs:
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         run: |
+          TARGET_FLAG=""
+          if [ "$APK_TARGET" = "aarch64" ]; then TARGET_FLAG="--target aarch64"; fi
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --ci; then
+            if npm run tauri -- android build --apk --ci $TARGET_FLAG; then
               ok=1
               break
             fi
@@ -173,15 +184,31 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           umask 077
-          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
           keystore="$RUNNER_TEMP/android-release.keystore"
           trap 'rm -f "$keystore"' EXIT
-          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
-            --out "$RUNNER_TEMP/account-manager-release.apk" \
-            src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+              --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$RUNNER_TEMP/account-manager-release.apk" \
+              src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
+          elif [ "${{ github.ref_type }}" != "tag" ]; then
+            echo "No release keystore configured; signing with the standard Android debug key (dispatch builds only, not for public distribution)." >&2
+            debug_keystore="$HOME/.android/debug.keystore"
+            if [ ! -f "$debug_keystore" ]; then
+              mkdir -p "$HOME/.android"
+              keytool -genkeypair -keystore "$debug_keystore" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+              --ks "$debug_keystore" --ks-key-alias androiddebugkey \
+              --ks-pass pass:android --key-pass pass:android \
+              --out "$RUNNER_TEMP/account-manager-release.apk" \
+              src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
+          else
+            echo "Missing release keystore secrets (ANDROID_KEYSTORE_BASE64) for a tag release build." >&2
+            exit 1
+          fi
       - name: Verify APK signature
         run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
       - uses: actions/upload-artifact@v7
@@ -370,7 +397,7 @@ jobs:
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            gh release edit "$RELEASE_TAG" --title "Muse Talk $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then
@@ -378,6 +405,6 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" \
               "${extra_args[@]}" \
-              --title "叠号 $RELEASE_TAG" \
+              --title "Muse Talk $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
           fi

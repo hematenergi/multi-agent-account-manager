@@ -148,6 +148,42 @@ class ExportProfileCookiesArgs {
 }
 
 @InvokeArg
+class EnsureGroupWebViewArgs {
+    var providerId: String = ""
+    var uuid: String = ""
+    var entryUrl: String = ""
+    var allowedHosts: Array<String> = emptyArray()
+    var proxyUrl: String? = null
+    var timezoneInitScript: String? = null
+}
+
+@InvokeArg
+class GroupWebViewUuidArgs {
+    var uuid: String = ""
+}
+
+@InvokeArg
+class NavigateGroupWebViewArgs {
+    var uuid: String = ""
+    var url: String = ""
+}
+
+@InvokeArg
+class EvaluateGroupWebViewArgs {
+    var uuid: String = ""
+    var script: String = ""
+}
+
+@InvokeArg
+class ReleaseGroupWebViewArgs {
+    var uuid: String = ""
+    var providerId: String = ""
+    var entryUrl: String = ""
+    var allowedHosts: Array<String> = emptyArray()
+    var park: Boolean = true
+}
+
+@InvokeArg
 class OpenExternalUrlArgs {
     var url: String = ""
 }
@@ -512,6 +548,124 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             } catch (error: Exception) {
                 invoke.reject(AccountSessionLanguage.text("导出 Cookie 失败，请稍后重试", "Failed to export cookies. Please retry later."))
             }
+        }
+    }
+
+    // ---- Headless group-turn WebView bridge (see GroupTurnWebView.kt) ----
+
+    @Command
+    fun ensureGroupWebView(invoke: Invoke) {
+        val args = invoke.parseArgs(EnsureGroupWebViewArgs::class.java)
+        activity.runOnUiThread {
+            val spec = GroupTurnSpec(
+                providerId = args.providerId,
+                uuid = args.uuid,
+                entryUrl = args.entryUrl,
+                allowedHosts = args.allowedHosts.toList(),
+                proxyUrl = args.proxyUrl,
+                timezoneInitScript = args.timezoneInitScript,
+            )
+            GroupTurnWebViews.ensure(activity, spec) { result ->
+                result
+                    .onSuccess { url ->
+                        invoke.resolve(JSObject().apply { put("url", url) })
+                    }
+                    .onFailure { t ->
+                        invoke.reject(t.message ?: "Failed to open group webview")
+                    }
+            }
+        }
+    }
+
+    @Command
+    fun navigateGroupWebView(invoke: Invoke) {
+        val args = invoke.parseArgs(NavigateGroupWebViewArgs::class.java)
+        activity.runOnUiThread {
+            GroupTurnWebViews.navigate(args.uuid, args.url)
+                .onSuccess { invoke.resolve(JSObject()) }
+                .onFailure { t -> invoke.reject(t.message ?: "Failed to navigate group webview") }
+        }
+    }
+
+    @Command
+    fun evaluateGroupWebView(invoke: Invoke) {
+        val args = invoke.parseArgs(EvaluateGroupWebViewArgs::class.java)
+        activity.runOnUiThread {
+            GroupTurnWebViews.evaluate(args.uuid, args.script) { result ->
+                result
+                    .onSuccess { value ->
+                        invoke.resolve(JSObject().apply { put("value", value) })
+                    }
+                    .onFailure { t -> invoke.reject(t.message ?: "Failed to evaluate script") }
+            }
+        }
+    }
+
+    @Command
+    fun getGroupWebViewUrl(invoke: Invoke) {
+        val args = invoke.parseArgs(GroupWebViewUuidArgs::class.java)
+        activity.runOnUiThread {
+            GroupTurnWebViews.currentUrl(args.uuid)
+                .onSuccess { url ->
+                    invoke.resolve(JSObject().apply { put("url", url) })
+                }
+                .onFailure { t -> invoke.reject(t.message ?: "Group webview not found") }
+        }
+    }
+
+    @Command
+    fun releaseGroupWebView(invoke: Invoke) {
+        val args = invoke.parseArgs(ReleaseGroupWebViewArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                val spec = GroupTurnSpec(
+                    providerId = args.providerId,
+                    uuid = args.uuid,
+                    entryUrl = args.entryUrl,
+                    allowedHosts = args.allowedHosts.toList(),
+                    proxyUrl = null,
+                    timezoneInitScript = null,
+                )
+                GroupTurnWebViews.release(spec, args.park)
+                invoke.resolve(JSObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Failed to release group webview")
+            }
+        }
+    }
+
+    // ---- Group-turn keep-alive: foreground service (see GroupTurnKeepAliveService.kt) ----
+
+    @Command
+    fun acquireGroupTurnKeepAlive(invoke: Invoke) {
+        try {
+            val active = GroupTurnKeepAliveService.acquire(activity)
+            invoke.resolve(JSObject().apply { put("active", active) })
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "Failed to start group turn keep-alive")
+        }
+    }
+
+    @Command
+    fun releaseGroupTurnKeepAlive(invoke: Invoke) {
+        try {
+            val active = GroupTurnKeepAliveService.release(activity)
+            invoke.resolve(JSObject().apply { put("active", active) })
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "Failed to stop group turn keep-alive")
+        }
+    }
+
+    @Command
+    fun ensureSingBoxBinary(invoke: Invoke) {
+        try {
+            SingBoxRuntime.ensureBinary(activity)
+                .onSuccess { path ->
+                    invoke.resolve(JSObject().apply { put("path", path) })
+                }
+                .onFailure { t -> invoke.reject(t.message ?: "Failed to install sing-box core") }
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "Failed to install sing-box core")
         }
     }
 

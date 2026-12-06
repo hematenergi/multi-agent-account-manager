@@ -186,6 +186,27 @@ pub async fn check_capabilities(app: &AppHandle) -> Result<MobileCapabilitiesRes
     .map_err(|e| e.to_string())
 }
 
+/// Path of the bundled sing-box core on Android. The Kotlin side extracts
+/// the asset matching the device ABI to the app's private files dir on
+/// first use (and smoke-tests it with `sing-box version`). Android only.
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingBoxBinaryResponse {
+  pub path: String,
+}
+
+#[cfg(target_os = "android")]
+pub async fn ensure_sing_box_binary(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: SingBoxBinaryResponse = bridge
+    .0
+    .run_mobile_plugin_async("ensureSingBoxBinary", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(std::path::PathBuf::from(resp.path))
+}
+
 #[cfg(mobile)]
 pub async fn open_account_session(
   app: &AppHandle,
@@ -342,6 +363,173 @@ pub async fn export_profile_cookies(
     .await
     .map_err(|e| e.to_string())?;
   Ok(resp.cookies)
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupTurnWebViewSpec {
+  pub provider_id: String,
+  pub uuid: String,
+  pub entry_url: String,
+  pub allowed_hosts: Vec<String>,
+  pub proxy_url: Option<String>,
+  pub timezone_init_script: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupWebViewUrlResponse {
+  url: String,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupWebViewValueResponse {
+  value: String,
+}
+
+/// Obtain (reuse or create) the headless WebView for a member's profile.
+/// Returns the WebView's current URL ("" when fresh / about:blank).
+#[cfg(target_os = "android")]
+pub async fn ensure_group_webview(
+  app: &AppHandle,
+  spec: GroupTurnWebViewSpec,
+) -> Result<String, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: GroupWebViewUrlResponse = bridge
+    .0
+    .run_mobile_plugin_async("ensureGroupWebView", spec)
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.url)
+}
+
+#[cfg(target_os = "android")]
+pub async fn navigate_group_webview(
+  app: &AppHandle,
+  uuid: &str,
+  url: &str,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "navigateGroupWebView",
+      serde_json::json!({ "uuid": uuid, "url": url }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Evaluate JS in the member's headless WebView. Returns the raw callback
+/// value (a JSON-encoded string, exactly as `WebView.evaluateJavascript`
+/// reports it), so callers must decode it the same way as
+/// `eval_json_callback` does on desktop.
+#[cfg(target_os = "android")]
+pub async fn evaluate_group_webview(
+  app: &AppHandle,
+  uuid: &str,
+  script: &str,
+) -> Result<String, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: GroupWebViewValueResponse = bridge
+    .0
+    .run_mobile_plugin_async(
+      "evaluateGroupWebView",
+      serde_json::json!({ "uuid": uuid, "script": script }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.value)
+}
+
+#[cfg(target_os = "android")]
+pub async fn group_webview_url(app: &AppHandle, uuid: &str) -> Result<String, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: GroupWebViewUrlResponse = bridge
+    .0
+    .run_mobile_plugin_async(
+      "getGroupWebViewUrl",
+      serde_json::json!({ "uuid": uuid }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.url)
+}
+
+/// Detach the headless WebView; park it for reuse when `park` is true
+/// (same cache the visible session uses), else destroy it.
+#[cfg(target_os = "android")]
+pub async fn release_group_webview(
+  app: &AppHandle,
+  uuid: &str,
+  provider_id: &str,
+  entry_url: &str,
+  allowed_hosts: Vec<String>,
+  park: bool,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "releaseGroupWebView",
+      serde_json::json!({
+        "uuid": uuid,
+        "providerId": provider_id,
+        "entryUrl": entry_url,
+        "allowedHosts": allowed_hosts,
+        "park": park,
+      }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupTurnKeepAliveResponse {
+  active: bool,
+}
+
+/// Mark one group turn in flight and start the foreground keep-alive
+/// service when the first turn begins (see `GroupTurnKeepAliveService.kt`).
+/// Returns whether the service is running afterwards. A failure is NOT
+/// fatal: the caller must run the turn unprotected, exactly as before
+/// the service existed.
+#[cfg(target_os = "android")]
+pub async fn acquire_group_turn_keep_alive(app: &AppHandle) -> Result<bool, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: GroupTurnKeepAliveResponse = bridge
+    .0
+    .run_mobile_plugin_async(
+      "acquireGroupTurnKeepAlive",
+      serde_json::json!({}),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.active)
+}
+
+/// Mark one group turn finished; the service stops itself when the last
+/// turn ends. Safe to call even when nothing was acquired.
+#[cfg(target_os = "android")]
+pub async fn release_group_turn_keep_alive(app: &AppHandle) -> Result<bool, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: GroupTurnKeepAliveResponse = bridge
+    .0
+    .run_mobile_plugin_async(
+      "releaseGroupTurnKeepAlive",
+      serde_json::json!({}),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.active)
 }
 
 #[cfg(mobile)]

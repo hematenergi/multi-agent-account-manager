@@ -7,7 +7,6 @@ use crate::providers::{
 };
 #[cfg(desktop)]
 use crate::providers::is_verified_callback_origin;
-#[cfg(desktop)]
 use crate::site_adapters::SiteAdapterConfig;
 use crate::site_adapters::{self, SiteAdaptersSnapshot};
 use crate::storage::GroupChatMessage;
@@ -35,7 +34,7 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-pub const APP_TITLE: &str = "叠号";
+pub const APP_TITLE: &str = "Muse Talk";
 const MAX_GROUP_MEMBERS: usize = 30;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
@@ -50,7 +49,7 @@ const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
 const MAX_WARM_DESKTOP_VIEWS: usize = 10;
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "android"))]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const GROUP_IDLE_RECLAIM_MS: u64 = 10 * 60 * 1000;
@@ -2140,7 +2139,7 @@ const IDENTITY_PROBE_JS: &str = r#"(() => {
   }
 })()"#;
 
-#[cfg(desktop)]
+#[cfg_attr(all(not(desktop), not(target_os = "android")), allow(dead_code))]
 fn build_new_chat_click_js(adapter: &SiteAdapterConfig) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   r#"(() => {
@@ -2538,7 +2537,7 @@ fn build_hark_close_expanded_js() -> String {
     .to_string()
 }
 
-#[cfg(desktop)]
+#[cfg_attr(all(not(desktop), not(target_os = "android")), allow(dead_code))]
 fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &str) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());
@@ -3093,7 +3092,7 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
     .replace("__PROMPT__", &prompt_json)
 }
 
-#[cfg(desktop)]
+#[cfg_attr(all(not(desktop), not(target_os = "android")), allow(dead_code))]
 fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());
@@ -4568,10 +4567,10 @@ struct InnerState {
   prewarm_failed: HashSet<AccountKey>,
   #[cfg(desktop)]
   cookie_checked_at: HashMap<AccountKey, u64>,
-  #[cfg(desktop)]
+  #[cfg(any(desktop, target_os = "android"))]
   in_flight_group_members: HashMap<AccountKey, usize>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
-  #[cfg(desktop)]
+  #[cfg(any(desktop, target_os = "android"))]
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
   group_channel_last_account: HashMap<(String, ProviderId), AccountKey>,
@@ -4997,7 +4996,7 @@ pub struct SessionManager {
   download_counter: AtomicU64,
   #[cfg(desktop)]
   recent_downloads: std::sync::Mutex<HashMap<u64, PathBuf>>,
-  #[cfg(desktop)]
+  #[cfg(any(desktop, target_os = "android"))]
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
   #[cfg(any(desktop, target_os = "android"))]
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
@@ -5049,7 +5048,7 @@ impl SessionManager {
       download_counter: AtomicU64::new(1),
       #[cfg(desktop)]
       recent_downloads: std::sync::Mutex::new(HashMap::new()),
-      #[cfg(desktop)]
+      #[cfg(any(desktop, target_os = "android"))]
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
       #[cfg(any(desktop, target_os = "android"))]
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
@@ -5071,10 +5070,10 @@ impl SessionManager {
         prewarm_failed: HashSet::new(),
         #[cfg(desktop)]
         cookie_checked_at: HashMap::new(),
-        #[cfg(desktop)]
+        #[cfg(any(desktop, target_os = "android"))]
         in_flight_group_members: HashMap::new(),
         group_context_synced: HashMap::new(),
-        #[cfg(desktop)]
+        #[cfg(any(desktop, target_os = "android"))]
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
         account_last_assigned_ms: HashMap::new(),
@@ -5629,7 +5628,7 @@ impl SessionManager {
   }
 
   async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
-    #[cfg(desktop)]
+    #[cfg(any(desktop, target_os = "android"))]
     {
       let (pools, relay_proxy, accounts) = {
         let locked = self.inner.lock().await;
@@ -5652,7 +5651,7 @@ impl SessionManager {
         }
       }
     }
-    #[cfg(not(desktop))]
+    #[cfg(not(any(desktop, target_os = "android")))]
     let _ = app;
     Ok(())
   }
@@ -7226,7 +7225,7 @@ impl SessionManager {
       }
     }
 
-    #[cfg(desktop)]
+    #[cfg(any(desktop, target_os = "android"))]
     if has_active_sub {
       let sub_res =
         crate::singbox_sidecar::test_subscription_nodes_temp(app, &sub_nodes, bypass_tun).await?;
@@ -7249,7 +7248,7 @@ impl SessionManager {
         }
       }
     }
-    #[cfg(not(desktop))]
+    #[cfg(not(any(desktop, target_os = "android")))]
     let (_app, _bypass_tun) = (app, bypass_tun);
 
     Ok(results)
@@ -23114,6 +23113,7 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    fallback_reason_out: &mut Option<String>,
   ) -> Option<Option<String>> {
     let (enabled, proxy_url, timezone, entry_url, bound_thread_url) = {
       let locked = self.inner.lock().await;
@@ -23452,6 +23452,10 @@ impl SessionManager {
             .await;
           return Some(None);
         }
+        // Mobile has no WebView fallback: remember the protocol failure
+        // reason so the mobile branch can show it instead of the generic
+        // "mobile only supports protocol-direct" message.
+        *fallback_reason_out = Some(reason);
         self
           .update_group_message_state(
             app,
@@ -23673,6 +23677,15 @@ impl SessionManager {
 
     match transport {
       ResolvedMemberTransport::WebView { .. } => {
+        // Holds the protocol failure reason when the protocol turn falls
+        // back to WebView. On Android the drive loop below runs next and
+        // reports its own outcome; on iOS (no drive loop yet) the fallback
+        // branch shows this reason instead of the generic message.
+        // NOTE: declared here, outside the provider `if` below — the
+        // fallback branch reads it, and a declaration inside the `if`
+        // would be out of scope there (a latent Android-only compile
+        // error: desktop builds never compile that branch).
+        let mut protocol_fallback_reason: Option<String> = None;
         if member_key.provider_id.is_hark()
           || member_key.provider_id.is_muse()
           || member_key.provider_id.is_cue()
@@ -23691,6 +23704,7 @@ impl SessionManager {
               fallback_stage_instruction,
               attachment,
               hop_depth,
+              &mut protocol_fallback_reason,
             )
             .await
           {
@@ -23769,19 +23783,81 @@ impl SessionManager {
         }
         #[cfg(not(desktop))]
         {
-          let _ = (fallback_stage_instruction, attachment);
-          self
-            .update_group_message_state(
-              app,
-              group_id,
-              msg_id,
-              GroupReplyStatus::Error,
-              None,
-              Some(Some("移动端仅支持 Hark / Muse 协议直连或 OpenAI API 成员，请确认账号已登录并开启协议直连".to_string())),
-              true,
-            )
-            .await;
-          None
+          // Android drives the member's headless WebView through the native
+          // account-session plugin (see `execute_mobile_webview_member_turn`);
+          // iOS has no such bridge yet and keeps the previous behavior.
+          #[cfg(target_os = "android")]
+          {
+            let member_lock = {
+              let mut locked = self.inner.lock().await;
+              *locked
+                .in_flight_group_members
+                .entry(member_key.clone())
+                .or_insert(0) += 1;
+              Arc::clone(
+                locked
+                  .group_member_locks
+                  .entry(member_key.clone())
+                  .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+              )
+            };
+            let _member_guard = member_lock.lock_owned().await;
+            let reply = if let Ok(_permit) =
+              Arc::clone(&self.group_worker_semaphore).acquire_owned().await
+            {
+              self
+                .execute_mobile_webview_member_turn(
+                  app,
+                  group_id,
+                  member_key,
+                  msg_id,
+                  user_msg_id,
+                  raw_user_content,
+                  stage_instruction,
+                  fallback_stage_instruction,
+                  attachment,
+                  hop_depth,
+                )
+                .await
+            } else {
+              None
+            };
+
+            {
+              let mut locked = self.inner.lock().await;
+              if let Some(cnt) = locked.in_flight_group_members.get_mut(member_key) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                  locked.in_flight_group_members.remove(member_key);
+                }
+              }
+            }
+            reply
+          }
+          #[cfg(not(target_os = "android"))]
+          {
+            let _ = (fallback_stage_instruction, attachment);
+            // No WebView member turn exists on this platform: show the real
+            // protocol failure reason when we have one; otherwise keep the
+            // generic message (e.g. protocol never attempted because it is
+            // disabled, or no login cookies could be read).
+            let err_msg = protocol_fallback_reason.unwrap_or_else(|| {
+              "移动端仅支持 Hark / Muse 协议直连或 OpenAI API 成员，请确认账号已登录并开启协议直连"
+                .to_string()
+            });
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Error,
+                None,
+                Some(Some(err_msg)),
+                true,
+              )
+              .await;
+            None
+          }
         }
       }
       ResolvedMemberTransport::OpenAiApi { agent }
@@ -24581,6 +24657,862 @@ impl SessionManager {
             &wv,
             &adapter,
           )
+          .await;
+        return Some(final_text);
+      }
+      break;
+    }
+
+    self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Error,
+        Some(String::new()),
+        Some(Some("等待回复超时，请切换至该账号页面查看详情".to_string())),
+        true,
+      )
+      .await;
+    None
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mobile (Android) webview group turns.
+  //
+  // DESIGN
+  // ------
+  // Desktop drives a hidden Tauri WebView per member. Android has no such
+  // WebView: member sessions live in the native account-session plugin
+  // (`AccountWebActivity`, a visible Activity). This section is the mobile
+  // equivalent: it drives a *headless* WebView owned by the plugin
+  // (`GroupTurnWebViews` in
+  // `plugins/account-session/android/.../GroupTurnWebView.kt`) through the
+  // same plugin-invoke pattern the rest of the mobile code uses
+  // (`platform::mobile::*`).
+  //
+  // The loop mirrors `execute_webview_member_turn` step for step, reusing its
+  // pure pieces (prompt building, the send/poll JS builders, the site
+  // adapters, the message-state updates) and replacing only the
+  // webview-access layer:
+  //   ensure   -> plugin `ensureGroupWebView` (reuse a parked page or create
+  //               a profile-bound headless WebView, 1x1 px, attached to the
+  //               decor view so JS timers keep running)
+  //   navigate -> plugin `navigateGroupWebView` (`loadUrl`)
+  //   eval     -> plugin `evaluateGroupWebView` (`evaluateJavascript`),
+  //               decoded exactly like desktop `eval_json_callback`
+  //   settle   -> poll `document.readyState === 'complete'`
+  //   release  -> plugin `releaseGroupWebView` (park for reuse / destroy)
+  //
+  // Differences from desktop, and why:
+  //   - view_instance_id is always 0, exactly like the protocol turn does:
+  //     `is_view_instance_valid` treats 0 as valid for muse/hark/cue/
+  //     xiaodou/dot, and the prompt builder keys its context sync on it.
+  //   - Attachments are inlined into the prompt (same as the protocol turn)
+  //     instead of being attached into the page: there is no desktop-style
+  //     file-input bridge in the headless view.
+  //   - Hark expanded-card extraction is skipped: its helper is desktop-only
+  //     and only affects the hark adapter.
+  //   - The protocol turn runs BEFORE this loop (see `run_group_member_turn`);
+  //     this loop is the fallback, mirroring the desktop order.
+  //
+  // UNVERIFIED ASSUMPTIONS (no Android device on this VM):
+  //   - A 1x1 INVISIBLE WebView attached to the decor view keeps JS timers
+  //     and streaming alive long enough for the provider SPA to answer. If
+  //     the system throttles it, turns time out in the poll loop.
+  //   - `evaluateJavascript` keeps working while the app is foregrounded on
+  //     the group screen. Backgrounding the app mid-turn may destroy the
+  //     WebView; the turn then fails with an error, never silently.
+  //   - The headless page behaves like the visible session page for the
+  //     send/poll scripts (same profile cookies, same DOM). If the provider
+  //     serves a different layout to a backgrounded view, the composer may
+  //     not be found (`no_composer`) and the turn errors out.
+  // ---------------------------------------------------------------------------
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  async fn mobile_eval_json(
+    app: &AppHandle,
+    uuid: &str,
+    js: &str,
+  ) -> Option<serde_json::Value> {
+    let raw = tokio::time::timeout(
+      std::time::Duration::from_millis(5000),
+      crate::platform::mobile::evaluate_group_webview(app, uuid, js),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if let Ok(inner_json) = serde_json::from_str::<String>(&raw) {
+      if let Ok(val) = serde_json::from_str::<serde_json::Value>(&inner_json) {
+        return Some(val);
+      }
+    }
+    serde_json::from_str::<serde_json::Value>(&raw).ok()
+  }
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  async fn mobile_wait_settled(app: &AppHandle, uuid: &str, max_ticks: usize) {
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    for _ in 0..max_ticks {
+      if let Some(val) =
+        Self::mobile_eval_json(app, uuid, "document.readyState === 'complete'").await
+      {
+        if val.as_bool() == Some(true) {
+          return;
+        }
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+  }
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  async fn mobile_group_webview_spec(
+    &self,
+    member_key: &AccountKey,
+  ) -> Result<crate::platform::mobile::GroupTurnWebViewSpec, String> {
+    let locked = self.inner.lock().await;
+    let Some(acc) = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == member_key.provider_id && a.uuid == member_key.uuid)
+      .cloned()
+    else {
+      return Err("账号不存在或已被移除".to_string());
+    };
+    if acc.auth_state == AuthState::LoggedOut {
+      return Err("该账号当前处于未登录状态，请先前往登录".to_string());
+    }
+    let Some(spec) = resolve_provider(&member_key.provider_id) else {
+      return Err("账号不存在或已被移除".to_string());
+    };
+    let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+      .ok()
+      .flatten()
+      .and_then(|upstream| crate::proxy_bridge::resolve_local_http_proxy(&upstream).ok())
+      .map(|u| platform::format_account_proxy(&u));
+    let timezone_init_script = acc
+      .timezone
+      .as_deref()
+      .map(platform::build_timezone_override_init_js);
+    Ok(crate::platform::mobile::GroupTurnWebViewSpec {
+      provider_id: acc.provider_id.as_str().to_string(),
+      uuid: acc.uuid.clone(),
+      entry_url: spec.info.entry_url,
+      allowed_hosts: spec.allowed_hosts,
+      proxy_url,
+      timezone_init_script,
+    })
+  }
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  async fn mobile_prepare_group_member_thread(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    spec: &crate::platform::mobile::GroupTurnWebViewSpec,
+    current_url: &mut String,
+  ) {
+    let (app_data_dir, bound_url) = {
+      let locked = self.inner.lock().await;
+      let group_opt = locked.store.group_chats.iter().find(|g| g.id == group_id);
+      let bound = group_opt
+        .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+        .map(|tb| tb.thread_url.clone())
+        .or_else(|| {
+          if !member_key.provider_id.is_cue() {
+            return None;
+          }
+          let aid = group_opt
+            .and_then(|g| g.member_roles.iter().find(|mr| &mr.member == member_key))
+            .and_then(|mr| mr.cue_agent_uid.as_deref())?;
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == member_key.provider_id && a.uuid == member_key.uuid)
+            .and_then(|a| a.cue_agents.iter().find(|p| p.agent_uid == aid))
+            .map(|p| format!("https://cue.im/chat/{}", p.session_uid))
+        });
+      (locked.app_data_dir.clone(), bound)
+    };
+    let Some(provider_spec) = resolve_provider(&member_key.provider_id) else {
+      return;
+    };
+    // A fresh headless view starts at about:blank: load the bound thread or
+    // the entry page first (desktop never sees this: its warm-pool views are
+    // already on a page).
+    if current_url.trim().is_empty() || current_url == "about:blank" {
+      let target = bound_url
+        .clone()
+        .unwrap_or_else(|| spec.entry_url.clone());
+      if let Ok(target_url) = Url::parse(&target) {
+        if matches!(
+          classify_top_level_url(&provider_spec, &target_url, false),
+          NavigationDecision::AllowHttps
+        ) {
+          if crate::platform::mobile::navigate_group_webview(
+            app,
+            &member_key.uuid,
+            target_url.as_str(),
+          )
+          .await
+          .is_ok()
+          {
+            Self::mobile_wait_settled(app, &member_key.uuid, 20).await;
+            if let Ok(u) =
+              crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
+            {
+              *current_url = u;
+            }
+          }
+        }
+      }
+      return;
+    }
+    let host = Url::parse(current_url)
+      .ok()
+      .and_then(|u| u.host_str().map(ToString::to_string))
+      .unwrap_or_default();
+    let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+    if adapter.thread_url_patterns.is_empty() {
+      return;
+    }
+    if let Some(bound_str) = bound_url {
+      if let Ok(target_url) = Url::parse(&bound_str) {
+        let same = target_url.as_str().trim_end_matches('/')
+          == current_url.trim_end_matches('/');
+        if matches!(
+          classify_top_level_url(&provider_spec, &target_url, false),
+          NavigationDecision::AllowHttps
+        ) && !same
+        {
+          if crate::platform::mobile::navigate_group_webview(
+            app,
+            &member_key.uuid,
+            target_url.as_str(),
+          )
+          .await
+          .is_ok()
+          {
+            Self::mobile_wait_settled(app, &member_key.uuid, 24).await;
+            if let Ok(u) =
+              crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
+            {
+              *current_url = u;
+            }
+          }
+        }
+      }
+      return;
+    }
+    let on_existing_thread = adapter
+      .thread_url_patterns
+      .iter()
+      .any(|p| !p.is_empty() && current_url.contains(p));
+    if !on_existing_thread {
+      return;
+    }
+    if !adapter.new_chat_selectors.is_empty() {
+      let click_js = build_new_chat_click_js(&adapter);
+      if Self::mobile_eval_json(app, &member_key.uuid, &click_js)
+        .await
+        .and_then(|v| v.get("clicked").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+      {
+        Self::mobile_wait_settled(app, &member_key.uuid, 14).await;
+        if let Ok(u) = crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
+        {
+          *current_url = u;
+        }
+        return;
+      }
+    }
+    if let Some(new_url) = adapter
+      .new_chat_url
+      .as_deref()
+      .and_then(|s| Url::parse(s).ok())
+    {
+      let same =
+        new_url.as_str().trim_end_matches('/') == current_url.trim_end_matches('/');
+      if matches!(
+        classify_top_level_url(&provider_spec, &new_url, false),
+        NavigationDecision::AllowHttps
+      ) && !same
+      {
+        if crate::platform::mobile::navigate_group_webview(
+          app,
+          &member_key.uuid,
+          new_url.as_str(),
+        )
+        .await
+        .is_ok()
+        {
+          Self::mobile_wait_settled(app, &member_key.uuid, 20).await;
+          if let Ok(u) = crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
+          {
+            *current_url = u;
+          }
+        }
+      }
+    }
+  }
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  async fn mobile_persist_group_thread_binding(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    current_url: &str,
+    adapter: &SiteAdapterConfig,
+  ) {
+    if adapter.thread_url_patterns.is_empty() {
+      return;
+    }
+    let matches_pat = adapter
+      .thread_url_patterns
+      .iter()
+      .any(|p| !p.is_empty() && current_url.contains(p));
+    if !matches_pat {
+      return;
+    }
+    self
+      .save_group_thread_url_binding(app, group_id, member_key, current_url.to_string())
+      .await;
+  }
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  async fn execute_mobile_webview_member_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+    fallback_stage_instruction: Option<&str>,
+    attachment: Option<&GroupAttachment>,
+    hop_depth: u8,
+  ) -> Option<String> {
+    if !self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Sending,
+        None,
+        Some(None),
+        false,
+      )
+      .await
+    {
+      return None;
+    }
+
+    let spec = match self.mobile_group_webview_spec(member_key).await {
+      Ok(spec) => spec,
+      Err(err) => {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            Some(String::new()),
+            Some(Some(err)),
+            true,
+          )
+          .await;
+        return None;
+      }
+    };
+
+    let mut current_url =
+      match crate::platform::mobile::ensure_group_webview(app, spec.clone()).await {
+        Ok(url) => url,
+        Err(err) => {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some(err)),
+              true,
+            )
+            .await;
+          return None;
+        }
+      };
+
+    // Keep the process alive while the turn runs: a foreground service
+    // (persistent notification) so Android does not kill the app — and
+    // the turn with it — when the user leaves the app mid-turn. An
+    // acquire failure is not fatal: the turn then runs unprotected,
+    // exactly as before the service existed.
+    let _ = crate::platform::mobile::acquire_group_turn_keep_alive(app).await;
+
+    let reply = self
+      .run_mobile_webview_turn(
+        app,
+        group_id,
+        member_key,
+        msg_id,
+        user_msg_id,
+        raw_user_content,
+        stage_instruction,
+        fallback_stage_instruction,
+        attachment,
+        hop_depth,
+        &spec,
+        &mut current_url,
+      )
+      .await;
+
+    // Always release the headless view (parked for the next turn / View).
+    let _ = crate::platform::mobile::release_group_webview(
+      app,
+      &member_key.uuid,
+      member_key.provider_id.as_str(),
+      &spec.entry_url,
+      spec.allowed_hosts.clone(),
+      true,
+    )
+    .await;
+    // Last turn out stops the keep-alive service (refcounted; a parallel
+    // member turn keeps it running). Safe even if acquire failed.
+    let _ = crate::platform::mobile::release_group_turn_keep_alive(app).await;
+    reply
+  }
+
+  #[cfg(all(not(desktop), target_os = "android"))]
+  #[allow(clippy::too_many_arguments)]
+  async fn run_mobile_webview_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+    fallback_stage_instruction: Option<&str>,
+    attachment: Option<&GroupAttachment>,
+    hop_depth: u8,
+    spec: &crate::platform::mobile::GroupTurnWebViewSpec,
+    current_url: &mut String,
+  ) -> Option<String> {
+    // Attachments cannot be attached into the headless page (no file-input
+    // bridge); inline them into the prompt instead, exactly like the
+    // protocol turn does.
+    let inlined_stage = match attachment {
+      Some(att) => {
+        if let Some(fb) = fallback_stage_instruction.filter(|s| !s.trim().is_empty()) {
+          Some(fb.to_string())
+        } else {
+          let clipped: String = att.content.trim().chars().take(6000).collect();
+          let header = stage_instruction.unwrap_or("请完整阅读以下附加资料并给出回答：");
+          Some(format!("{header}\n\n[{}]\n{clipped}", att.filename))
+        }
+      }
+      None => stage_instruction.map(ToString::to_string),
+    };
+    let effective_stage_instruction = inlined_stage.as_deref();
+
+    self
+      .mobile_prepare_group_member_thread(app, group_id, member_key, spec, current_url)
+      .await;
+
+    let host = Url::parse(current_url)
+      .ok()
+      .and_then(|u| u.host_str().map(ToString::to_string))
+      .unwrap_or_default();
+    let adapter = {
+      let locked = self.inner.lock().await;
+      let app_data_dir = locked.app_data_dir.clone();
+      site_adapters::resolve_adapter_for_host(&app_data_dir, &host)
+    };
+
+    for retry_round in 0..2usize {
+      Self::mobile_wait_settled(app, &member_key.uuid, 18).await;
+
+      let Some((_, _, prompt_text, fingerprint)) = self
+        .build_turn_prompt_for_member(
+          group_id,
+          member_key,
+          0,
+          msg_id,
+          user_msg_id,
+          raw_user_content,
+          effective_stage_instruction,
+          hop_depth,
+        )
+        .await
+      else {
+        return None;
+      };
+
+      let mut send_js = build_group_send_js(&adapter, msg_id, &prompt_text);
+      let mut send_res_opt = None;
+      let mut send_eval_misses = 0usize;
+      let mut recovered_dead_wv = false;
+      for attempt in 0..24 {
+        let send_res = match Self::mobile_eval_json(app, &member_key.uuid, &send_js).await {
+          Some(v) => {
+            send_eval_misses = 0;
+            v
+          }
+          None => {
+            send_eval_misses += 1;
+            if !recovered_dead_wv && send_eval_misses >= 4 {
+              // The headless view is hung or its renderer died: destroy it
+              // and start a fresh one (same recovery as desktop).
+              recovered_dead_wv = true;
+              send_eval_misses = 0;
+              let _ = crate::platform::mobile::release_group_webview(
+                app,
+                &member_key.uuid,
+                member_key.provider_id.as_str(),
+                &spec.entry_url,
+                spec.allowed_hosts.clone(),
+                false,
+              )
+              .await;
+              if let Ok(url) =
+                crate::platform::mobile::ensure_group_webview(app, spec.clone()).await
+              {
+                *current_url = url;
+                Self::mobile_wait_settled(app, &member_key.uuid, 18).await;
+                if let Some((_, _, rebuilt, _)) = self
+                  .build_turn_prompt_for_member(
+                    group_id,
+                    member_key,
+                    0,
+                    msg_id,
+                    user_msg_id,
+                    raw_user_content,
+                    effective_stage_instruction,
+                    hop_depth,
+                  )
+                  .await
+                {
+                  send_js = build_group_send_js(&adapter, msg_id, &rebuilt);
+                }
+                continue;
+              }
+            }
+            if send_eval_misses >= 6 || attempt == 23 {
+              self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Error,
+                  Some(String::new()),
+                  Some(Some("无法向该账号页面注入消息脚本".to_string())),
+                  true,
+                )
+                .await;
+              return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            continue;
+          }
+        };
+        let ok = send_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+        if ok || status_str != "no_composer" || attempt == 23 {
+          send_res_opt = Some(send_res);
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+      }
+      let send_res = send_res_opt?;
+
+      if !send_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+        let err_msg = send_res
+          .get("error")
+          .and_then(|v| v.as_str())
+          .unwrap_or("向该账号发送消息失败")
+          .to_string();
+        let final_status = if status_str == "logged_out" || status_str == "needs_auth" {
+          self
+            .apply_logged_out_state(app, member_key.clone(), 0)
+            .await;
+          GroupReplyStatus::NeedsAuth
+        } else if status_str == "page_error" {
+          self
+            .apply_page_error_state(app, member_key.clone(), 0, err_msg.clone())
+            .await;
+          GroupReplyStatus::Error
+        } else {
+          GroupReplyStatus::Error
+        };
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            final_status,
+            Some(String::new()),
+            Some(Some(err_msg)),
+            true,
+          )
+          .await;
+        return None;
+      }
+
+      {
+        let mut locked = self.inner.lock().await;
+        locked.group_context_synced.insert(
+          (group_id.to_string(), member_key.clone()),
+          (0, fingerprint),
+        );
+      }
+
+      if !self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Streaming,
+          Some(String::new()),
+          Some(None),
+          false,
+        )
+        .await
+      {
+        return None;
+      }
+
+      let poll_js = build_group_poll_js(&adapter, msg_id);
+      let mut last_pushed_text = String::new();
+      let mut last_pushed_is_transient = false;
+      let mut poll_eval_misses = 0usize;
+      let mut trigger_reload_retry = false;
+      for _ in 0..420 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let res = match Self::mobile_eval_json(app, &member_key.uuid, &poll_js).await {
+          Some(v) => {
+            poll_eval_misses = 0;
+            v
+          }
+          None => {
+            poll_eval_misses += 1;
+            let view_alive = crate::platform::mobile::group_webview_url(app, &member_key.uuid)
+              .await
+              .is_ok();
+            if view_alive && poll_eval_misses < 6 {
+              continue;
+            }
+            if retry_round == 0 && last_pushed_text.is_empty() {
+              trigger_reload_retry = true;
+              break;
+            }
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Error,
+                Some(if last_pushed_is_transient {
+                  String::new()
+                } else {
+                  last_pushed_text
+                }),
+                Some(Some("页面视图已关闭或刷新，连接中断".to_string())),
+                true,
+              )
+              .await;
+            return None;
+          }
+        };
+
+        let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("streaming");
+        let is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
+        let raw_text = res
+          .get("text")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .trim()
+          .to_string();
+        let text = if is_transient {
+          raw_text
+        } else {
+          Self::clean_extracted_reply_text(&raw_text)
+        };
+        let err_opt = res
+          .get("error")
+          .and_then(|v| v.as_str())
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty());
+
+        match state {
+          "stalled_retry" if retry_round == 0 => {
+            trigger_reload_retry = true;
+            break;
+          }
+          "stalled_retry" => {
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Error,
+                Some(String::new()),
+                Some(Some("发送后页面仍在发送中未发出，请切换至该账号页面检查网络后重试".to_string())),
+                true,
+              )
+              .await;
+            return None;
+          }
+          "done" => {
+            let final_text = if !text.is_empty() {
+              text
+            } else if !last_pushed_is_transient {
+              last_pushed_text
+            } else {
+              String::new()
+            };
+            // NOTE: no Hark expanded-card extraction on mobile; its helper
+            // is desktop-only and only affects the hark adapter.
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Done,
+                Some(final_text.clone()),
+                Some(None),
+                true,
+              )
+              .await;
+            if let Ok(u) =
+              crate::platform::mobile::group_webview_url(app, &member_key.uuid).await
+            {
+              *current_url = u;
+            }
+            self
+              .mobile_persist_group_thread_binding(app, group_id, member_key, current_url, &adapter)
+              .await;
+            return Some(final_text);
+          }
+          "needs_auth" => {
+            let final_text = if !text.is_empty() {
+              text
+            } else if !last_pushed_is_transient {
+              last_pushed_text
+            } else {
+              String::new()
+            };
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::NeedsAuth,
+                Some(final_text),
+                Some(Some(
+                  err_opt.unwrap_or_else(|| "检测到授权确认弹窗，请前往该账号页面点击允许".to_string()),
+                )),
+                true,
+              )
+              .await;
+            return None;
+          }
+          "error" => {
+            let final_text = if !text.is_empty() {
+              text
+            } else if !last_pushed_is_transient {
+              last_pushed_text
+            } else {
+              String::new()
+            };
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Error,
+                Some(final_text),
+                Some(Some(err_opt.unwrap_or_else(|| "生成回复失败".to_string()))),
+                true,
+              )
+              .await;
+            return None;
+          }
+          _ => {
+            if !is_transient && !text.is_empty() && text != last_pushed_text {
+              last_pushed_text = text.clone();
+              last_pushed_is_transient = false;
+              if !self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Streaming,
+                  Some(text),
+                  None,
+                  false,
+                )
+                .await
+              {
+                return None;
+              }
+            }
+          }
+        }
+      }
+
+      if trigger_reload_retry {
+        {
+          let mut locked = self.inner.lock().await;
+          locked
+            .group_context_synced
+            .remove(&(group_id.to_string(), member_key.clone()));
+        }
+        let _ = self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Sending,
+            Some(String::new()),
+            Some(None),
+            false,
+          )
+          .await;
+        // Reload the headless page in place; if the view is dead the next
+        // round's send loop recovers it (release + fresh ensure).
+        let _ = Self::mobile_eval_json(app, &member_key.uuid, "window.location.reload(); 'reloaded'").await;
+        Self::mobile_wait_settled(app, &member_key.uuid, 18).await;
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        continue;
+      }
+
+      if !last_pushed_text.is_empty() && !last_pushed_is_transient {
+        let final_text = last_pushed_text;
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Done,
+            Some(final_text.clone()),
+            Some(None),
+            true,
+          )
+          .await;
+        if let Ok(u) = crate::platform::mobile::group_webview_url(app, &member_key.uuid).await {
+          *current_url = u;
+        }
+        self
+          .mobile_persist_group_thread_binding(app, group_id, member_key, current_url, &adapter)
           .await;
         return Some(final_text);
       }

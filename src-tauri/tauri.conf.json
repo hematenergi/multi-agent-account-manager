@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
+  "productName": "Muse Talk",
   "version": "0.5.1",
   "identifier": "com.ldjx.accountmanager",
   "build": {
