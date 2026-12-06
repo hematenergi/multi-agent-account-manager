@@ -20500,6 +20500,23 @@ impl SessionManager {
     out
   }
 
+  fn broadcast_mention_len(after: &str) -> Option<usize> {
+    ["全体成员", "所有人", "全体"]
+      .into_iter()
+      .find(|token| after.starts_with(token))
+      .map(str::len)
+      .or_else(|| {
+        ["all", "semua"].into_iter().find_map(|token| {
+          let end = Self::starts_with_ignore_case(after, token)?;
+          (!after[end..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-'))
+          .then_some(end)
+        })
+      })
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn parse_at_mentions(
     content: &str,
@@ -20521,20 +20538,8 @@ impl SessionManager {
         continue;
       }
       let after = &content[idx + 1..];
-      if after.starts_with("全体成员")
-        || after.starts_with("全体")
-        || after.starts_with("所有人")
-      {
+      if Self::broadcast_mention_len(after).is_some() {
         return (true, Vec::new());
-      }
-      if let Some(end) = Self::starts_with_ignore_case(after, "all") {
-        if !after[end..]
-          .chars()
-          .next()
-          .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
-        {
-          return (true, Vec::new());
-        }
       }
       for (key, alias) in &sorted_aliases {
         if let Some(end) = Self::starts_with_ignore_case(after, alias) {
@@ -20591,24 +20596,7 @@ impl SessionManager {
       }
 
       let after = &content[cursor + 1..];
-      let mut matched_len: Option<usize> = None;
-      for kw in ["全体成员", "所有人", "全体"] {
-        if after.starts_with(kw) {
-          matched_len = Some(kw.len());
-          break;
-        }
-      }
-      if matched_len.is_none() {
-        if let Some(end) = Self::starts_with_ignore_case(after, "all") {
-          if !after[end..]
-            .chars()
-            .next()
-            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
-          {
-            matched_len = Some(end);
-          }
-        }
-      }
+      let mut matched_len = Self::broadcast_mention_len(after);
       if matched_len.is_none() {
         for alias in &sorted_aliases {
           if let Some(end) = Self::starts_with_ignore_case(after, alias) {
@@ -26116,6 +26104,15 @@ mod tests {
       SessionManager::parse_at_mentions("@all 总结", &members),
       (true, vec![])
     );
+
+    for text in ["@semua Ringkas", "@SEMUA Ringkas"] {
+      assert_eq!(SessionManager::parse_at_mentions(text, &members), (true, vec![]));
+      assert_eq!(SessionManager::strip_routing_mentions(text, &members), "Ringkas");
+    }
+    for text in ["test@semua.com", "@semuanya", "@semua_team", "@semua-team"] {
+      assert_eq!(SessionManager::parse_at_mentions(text, &members), (false, vec![]));
+      assert_eq!(SessionManager::strip_routing_mentions(text, &members), text);
+    }
 
     let dup_muse = AccountKey {
       provider_id: ProviderId::muse(),
