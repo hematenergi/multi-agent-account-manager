@@ -265,7 +265,7 @@ Di desktop, klik **"Pengaturan"** di kiri bawah (di seluler buka **"Saya → Pen
 
 ## Unduh & Instalasi
 
-Buka [GitHub Releases](https://github.com/sam666-byte/multi-agent-account-manager-refork-id-vpn/releases) untuk mengunduh paket instalasi sesuai platform:
+Buka [GitHub Releases](https://github.com/hematenergi/multi-agent-account-manager/releases) untuk mengunduh paket instalasi sesuai platform:
 
 | Platform | File Unduhan | Arsitektur / Persyaratan Sistem |
 | --- | --- | --- |
